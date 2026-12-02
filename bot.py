@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import socket
 import threading
 import urllib.request
@@ -25,16 +26,9 @@ chat_history = {}
 MAX_HISTORY = 12
 
 
-def ask_openrouter(channel_id: int, user_name: str, text: str) -> str:
-    history = chat_history.setdefault(channel_id, [])
-    history.append({"role": "user", "content": f"{user_name}: {text}"})
-    if len(history) > MAX_HISTORY:
-        history[:] = history[-MAX_HISTORY:]
-
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history
-
+def _call_or_model(model: str, messages: list) -> str:
     payload = json.dumps({
-        "model": "openrouter/free",
+        "model": model,
         "messages": messages,
         "temperature": 0.85,
         "max_tokens": 800,
@@ -53,10 +47,39 @@ def ask_openrouter(channel_id: int, user_name: str, text: str) -> str:
 
     with urllib.request.urlopen(req, timeout=25) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-        reply_text = data["choices"][0]["message"]["content"].strip()
+
+    msg = data["choices"][0]["message"]
+    raw_content = (msg.get("content") or "").strip()
+    clean_content = re.sub(r"<think>.*?</think>", "", raw_content, flags=re.DOTALL).strip()
+    return clean_content
+
+
+def ask_openrouter(channel_id: int, user_name: str, text: str) -> str:
+    history = chat_history.setdefault(channel_id, [])
+    history.append({"role": "user", "content": f"{user_name}: {text}"})
+    if len(history) > MAX_HISTORY:
+        history[:] = history[-MAX_HISTORY:]
+
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history
+
+    models_to_try = [
+        "meta-llama/llama-3.3-70b-instruct:free",
+        "google/gemma-3-27b-it:free",
+        "openrouter/free",
+    ]
+
+    reply_text = ""
+    last_err = None
+    for m in models_to_try:
+        try:
+            reply_text = _call_or_model(m, messages)
+            if reply_text:
+                break
+        except Exception as e:
+            last_err = e
 
     if not reply_text:
-        reply_text = "Хм, мысли запутались, повтори ещё раз."
+        reply_text = f"Что-то я задумалась и ничего не ответила ({last_err or 'пустой ответ'})."
 
     history.append({"role": "assistant", "content": reply_text})
     return reply_text
