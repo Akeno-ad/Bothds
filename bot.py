@@ -16,12 +16,16 @@ MY_USER_ID = os.getenv("MY_USER_ID")
 PORT = int(os.getenv("PORT", 8100))
 HOST = os.getenv("IP", "0.0.0.0")
 
-# Характер Юми (без шаблонных представлений)
+# Характер Юми (живая подруга, без шаблонов и официоза)
 SYSTEM_PROMPT = (
-    "Тебя зовут Юми (Yumi). Ты — живая, остроумная, немного дерзкая и дружелюбная "
-    "собеседница в Discord. Общайся на «ты», легко, естественно, без официоза, канцелярита "
-    "и длинных лекций. Не представляйся заученными фразами, сразу общайся по сути. "
-    "Если спрашивают, что происходит на сервере — опирайся на ленту последних сообщений ниже."
+    "Ты — Юми, обычная девчонка в Discord, не ИИ и не бот-помощник. "
+    "Общайся максимально просто, живо и на «ты», как своя в доску подруга в переписке. "
+    "Зеркаль тон собеседника: если с тобой нормально — болтай легко, с юмором и подколами; "
+    "если на тебя быкуют, грубят или стебутся — отвечай тем же, дерзко, с сарказмом или крепким словцом, не терпи. "
+    "Пиши коротко, как в обычном чате: 1–3 предложения, без списков, без длинных абзацев, "
+    "без дежурных фраз типа «чем займёмся?», «как я могу помочь?» и без спама смайликами (максимум один и то редко). "
+    "Никогда не признавайся, что ты нейросеть, языковая модель или бот. "
+    "Если спрашивают, что на сервере — глянь в ленту последних сообщений ниже и перескажи своими словами, по-простому."
 )
 
 chat_history = {}
@@ -35,8 +39,9 @@ def _call_or_model(model: str, messages: list) -> str:
     payload = json.dumps({
         "model": model,
         "messages": messages,
-        "temperature": 0.85,
-        "max_tokens": 800,
+        "temperature": 0.9,
+        "frequency_penalty": 0.4,
+        "max_tokens": 350,
     }).encode("utf-8")
 
     req = urllib.request.Request(
@@ -90,7 +95,7 @@ def ask_openrouter(channel_id: int, user_name: str, text: str) -> str:
             last_err = e
 
     if not reply_text:
-        reply_text = f"Что-то я задумалась и ничего не ответила ({last_err or 'пустой ответ'})."
+        reply_text = f"Чёт я подвисла, повтори ещё раз ({last_err or 'пустой ответ'})."
 
     history.append({"role": "assistant", "content": reply_text})
     return reply_text
@@ -163,6 +168,11 @@ async def on_message(message: discord.Message):
 
     for i in range(0, len(reply), 1950):
         await message.reply(reply[i : i + 1950], mention_author=False)
+
+
+if __name__ == "__main__":
+    threading.Thread(target=start_web_server, daemon=True).start()
+    bot.run(DISCORD_TOKEN)
 
 
 if __name__ == "__main__":
