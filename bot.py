@@ -1,195 +1,116 @@
 import os
-import datetime
-from collections import deque
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
 import discord
-from discord.ext import commands, tasks
 from google import genai
 from google.genai import types
-from keep_alive import start_web_server
 
-# --- НАСТРОЙКИ ИЗ ПЕРЕМЕННЫХ ОКРУЖЕНИЯ ХОСТИНГА ---
-DISCORD_TOKEN = os.environ.get("DISCORD_TOKEN")
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-MY_USER_ID = int(os.environ.get("MY_USER_ID", "0"))
+# 1. Переменные окружения
+DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+MY_USER_ID = os.getenv("MY_USER_ID")
+PORT = int(os.getenv("PORT", 8100))
 
-ai_client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+# 2. Инициализация клиента Gemini под ключи формата AQ... (через Bearer-заголовок)
+ai_client = genai.Client(
+    http_options=types.HttpOptions(
+        headers={"Authorization": f"Bearer {GEMINI_API_KEY}"}
+    )
+)
 
-SYSTEM_PROMPT = """
-Ты — девушка-смотрительница Discord-сервера и личная помощница владельца.
-Общайся легко, живо, на «ты», как обычная современная девушка — без официоза, канцелярита и душных лекций.
-Можешь быть дерзкой и саркастичной, если народ в чате берега путает, но с владельцем в личке общайся как своя в доску напарница.
-Никогда не говори, что ты ИИ, нейросеть или бот.
-"""
+# Характер Юми (можешь поправить текст под себя)
+SYSTEM_PROMPT = (
+    "Тебя зовут Юми (Yumi). Ты — живая, остроумная, немного дерзкая и дружелюбная "
+    "собеседница в Discord. Общайся на «ты», легко, естественно, без официоза, канцелярита "
+    "и длинных лекций. Отвечай по делу и в разговорном стиле."
+)
 
-intents = discord.Intents.default()
-intents.message_content = True
-intents.members = True
-
-bot = commands.Bot(command_prefix="!", intents=intents)
-
-channel_buffers = {}
-daily_logs = []
-dm_history = deque(maxlen=20)
-last_warning_time = {}
-
-TRIGGER_WORDS = [
-    "дурак", "идиот", "тупой", "клоун", "слышь", "закрой рот",
-    "пошел ты", "урод", "даун", "лох", "бесишь", "мразь", "хуй", "бля", "пизд", "еба"
-]
+# Простая память последних сообщений для каждого чата/пользователя
+chat_history = {}
+MAX_HISTORY = 12
 
 
-def ask_gemini(prompt: str) -> str:
+def ask_gemini(channel_id: int, user_name: str, text: str) -> str:
+    history = chat_history.setdefault(channel_id, [])
+    history.append(f"{user_name}: {text}")
+    if len(history) > MAX_HISTORY:
+        history[:] = history[-MAX_HISTORY:]
+
+    prompt = "\n".join(history)
+
     response = ai_client.models.generate_content(
-        model="gemini-3.5-flash-lite",
+        model="gemini-2.5-flash",
         contents=prompt,
         config=types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
             temperature=0.85,
         ),
     )
-    return response.text.strip()
+
+    reply_text = (response.text or "Хм, мысли запутались, повтори ещё раз.").strip()
+    history.append(f"Yumi: {reply_text}")
+    return reply_text
 
 
-def looks_like_conflict(text: str) -> bool:
-    lower = text.lower()
-    has_bad_word = any(word in lower for word in TRIGGER_WORDS)
-    is_screaming = len(text) > 15 and text.isupper()
-    return has_bad_word or is_screaming
+# 3. Мини-веб-сервер для Alwaysdata (чтобы сайт отвечал 200 OK на порту 8100)
+class KeepAliveHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write("Yumi is online!".encode("utf-8"))
+
+    def log_message(self, format, *args):
+        pass
+
+
+def start_web_server():
+    server = HTTPServer(("::", PORT), KeepAliveHandler)
+    server.serve_forever()
+
+
+# 4. Настройка Discord-бота
+intents = discord.Intents.default()
+intents.message_content = True
+
+bot = discord.Client(intents=intents)
 
 
 @bot.event
 async def on_ready():
-    await start_web_server()
-    print(f"Смотрительница в сети: {bot.user}")
-    if not evening_summary.is_running():
-        evening_summary.start()
-
-
-@bot.event
-async def on_member_join(member: discord.Member):
-    ts = datetime.datetime.now().strftime("%H:%M")
-    daily_logs.append(f"[{ts}] [СИСТЕМА] На сервер зашел новичок: {member.display_name}")
-
-
-@bot.event
-async def on_member_remove(member: discord.Member):
-    ts = datetime.datetime.now().strftime("%H:%M")
-    daily_logs.append(f"[{ts}] [СИСТЕМА] С сервера вышел: {member.display_name}")
+    print(f"Бот запущен как {bot.user} (ID: {bot.user.id})")
 
 
 @bot.event
 async def on_message(message: discord.Message):
-    if message.author == bot.user:
+    if message.author.bot:
         return
 
-    # 1. ЛИЧНЫЕ СООБЩЕНИЯ (ТОЛЬКО С ТОБОЙ + ПАМЯТЬ ДИАЛОГА)
-    if isinstance(message.channel, discord.DMChannel):
-        if message.author.id != MY_USER_ID:
-            return
+    is_dm = isinstance(message.channel, discord.DMChannel)
+    is_mentioned = bot.user in message.mentions
 
-        async with message.channel.typing():
-            dm_history.append(f"Владелец: {message.content}")
-            logs_text = "\n".join(daily_logs[-300:]) if daily_logs else "На сервере сегодня вообще тишина, никто ничего не писал."
-            chat_context = "\n".join(dm_history)
-
-            prompt = (
-                f"Вот лог событий со ВСЕГО Discord-сервера за сегодня (по всем каналам):\n"
-                f"{logs_text}\n\n"
-                f"Вот история вашей переписки с владельцем в личке:\n"
-                f"{chat_context}\n\n"
-                f"Ответь на последнее сообщение владельца. Если он спрашивает про новости или обстановку — "
-                f"расскажи, что творилось на всем сервере, в каких каналах была движуха, кто заходил/выходил и были ли конфликты."
-            )
-            
-            reply = ask_gemini(prompt)
-            dm_history.append(f"Ты: {reply}")
-            await message.channel.send(reply)
+    if not is_dm and not is_mentioned:
         return
 
-    # 2. СООБЩЕНИЯ НА СЕРВЕРЕ
-    ch_id = message.channel.id
-    if ch_id not in channel_buffers:
-        channel_buffers[ch_id] = deque(maxlen=15)
+    clean_text = message.content.replace(f"<@{bot.user.id}>", "").replace(f"<@!{bot.user.id}>", "").strip()
+    if not clean_text:
+        clean_text = "Привет!"
 
-    timestamp = datetime.datetime.now().strftime("%H:%M")
-    formatted_msg = f"[{timestamp}] {message.author.display_name}: {message.content}"
-    
-    channel_buffers[ch_id].append(formatted_msg)
-    daily_logs.append(f"#{message.channel.name} | {formatted_msg}")
-
-    if bot.user in message.mentions:
-        async with message.channel.typing():
-            clean_text = message.content.replace(f"<@{bot.user.id}>", "").strip()
-            context = "\n".join(channel_buffers[ch_id])
-            prompt = (
-                f"Контекст чата #{message.channel.name}:\n{context}\n\n"
-                f"Тебя упомянул {message.author.display_name}: «{clean_text}». Ответь коротко в своем характере."
-            )
-            reply = ask_gemini(prompt)
-            await message.reply(reply)
-        return
-
-    # 3. ДЕТЕКТОР СРАЧА
-    if looks_like_conflict(message.content):
-        now = datetime.datetime.now()
-        last_warn = last_warning_time.get(ch_id)
-
-        if last_warn and (now - last_warn).total_seconds() < 180:
-            return
-
-        context = "\n".join(channel_buffers[ch_id])
-        check_prompt = (
-            f"Последние сообщения из канала #{message.channel.name}:\n{context}\n\n"
-            f"Оцени ситуацию. Если люди просто по-дружески стебутся или шутят — напиши строго одно слово: ОК.\n"
-            f"Если там реально начинается агрессивный срач, оскорбления или жесткий конфликт — "
-            f"напиши убедительную угрозу в чат (пригрози, что сейчас позовешь владельца сервера и им прилетит). "
-            f"Пиши сразу текст для чата, без пояснений."
+    async with message.channel.typing():
+        reply = await bot.loop.run_in_executor(
+            None,
+            ask_gemini,
+            message.channel.id,
+            message.author.display_name,
+            clean_text,
         )
 
-        verdict = ask_gemini(check_prompt)
-
-        if verdict.upper() != "ОК" and not verdict.upper().startswith("ОК."):
-            last_warning_time[ch_id] = now
-
-            async with message.channel.typing():
-                await message.channel.send(verdict)
-
-            owner = await bot.fetch_user(MY_USER_ID)
-            if owner:
-                report_prompt = (
-                    f"Ты только что припугнула народ в канале #{message.channel.name}, потому что там начался срач.\n"
-                    f"Переписка:\n{context}\n\n"
-                    f"Напиши владельцу в личку коротко: доложи, кто с кем сцепился, из-за чего и что ты им пригрозила."
-                )
-                dm_report = ask_gemini(report_prompt)
-                full_alert = f"🚨 **Шухер в {message.channel.mention}**\n{dm_report}\n🔗 Прыгнуть в чат: {message.jump_url}"
-                
-                dm_history.append(f"Ты (алерт): {dm_report}")
-                await owner.send(full_alert)
+    # Discord ограничивает сообщения до 2000 символов
+    for i in range(0, len(reply), 1950):
+        await message.reply(reply[i : i + 1950], mention_author=False)
 
 
-# 4. ВЕЧЕРНЯЯ СВОДКА В 21:00 (UTC+2 / Киев)
-@tasks.loop(time=datetime.time(hour=19, minute=0))  # 19:00 UTC = 21:00 по Киеву (зимой)
-async def evening_summary():
-    owner = await bot.fetch_user(MY_USER_ID)
-    if not owner:
-        return
-
-    if not daily_logs:
-        summary_prompt = "Напиши владельцу в личку пару фраз, что день на всем сервере прошел вообще тихо."
-    else:
-        logs_text = "\n".join(daily_logs)
-        summary_prompt = (
-            f"Сделай для владельца живой, понятный дайджест новостей по ВСЕМУ серверу за день. "
-            f"Разбей по смыслу: в каких каналах что обсуждали, кто новенький зашел или вышел, "
-            f"и были ли конфликты, где тебе пришлось пригрозить. Вот лог за день:\n\n{logs_text}"
-        )
-
-    report = ask_gemini(summary_prompt)
-    dm_history.append(f"Ты (вечерняя сводка): {report}")
-    await owner.send(report)
-    
-    daily_logs.clear()
-
-
-bot.run(DISCORD_TOKEN)
+if __name__ == "__main__":
+    threading.Thread(target=start_web_server, daemon=True).start()
+    bot.run(DISCORD_TOKEN)
