@@ -4,6 +4,7 @@ import re
 import socket
 import threading
 import urllib.request
+from collections import deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import discord
@@ -15,15 +16,19 @@ MY_USER_ID = os.getenv("MY_USER_ID")
 PORT = int(os.getenv("PORT", 8100))
 HOST = os.getenv("IP", "0.0.0.0")
 
-# Характер Юми
+# Характер Юми (без шаблонных представлений)
 SYSTEM_PROMPT = (
     "Тебя зовут Юми (Yumi). Ты — живая, остроумная, немного дерзкая и дружелюбная "
     "собеседница в Discord. Общайся на «ты», легко, естественно, без официоза, канцелярита "
-    "и длинных лекций. Отвечай по делу и в разговорном стиле."
+    "и длинных лекций. Не представляйся заученными фразами, сразу общайся по сути. "
+    "Если спрашивают, что происходит на сервере — опирайся на ленту последних сообщений ниже."
 )
 
 chat_history = {}
 MAX_HISTORY = 12
+
+# Лента последних 30 сообщений из текстовых каналов сервера
+server_feed = deque(maxlen=30)
 
 
 def _call_or_model(model: str, messages: list) -> str:
@@ -60,7 +65,13 @@ def ask_openrouter(channel_id: int, user_name: str, text: str) -> str:
     if len(history) > MAX_HISTORY:
         history[:] = history[-MAX_HISTORY:]
 
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history
+    feed_text = "\n".join(server_feed) if server_feed else "Пока тишина, свежих сообщений в каналах нет."
+    full_system_prompt = (
+        f"{SYSTEM_PROMPT}\n\n"
+        f"Последние сообщения из текстовых каналов сервера:\n{feed_text}"
+    )
+
+    messages = [{"role": "system", "content": full_system_prompt}] + history
 
     models_to_try = [
         "meta-llama/llama-3.3-70b-instruct:free",
@@ -110,6 +121,7 @@ def start_web_server():
 # 3. Настройка Discord-бота
 intents = discord.Intents.default()
 intents.message_content = True
+intents.members = True
 
 bot = discord.Client(intents=intents)
 
@@ -123,6 +135,12 @@ async def on_ready():
 async def on_message(message: discord.Message):
     if message.author.bot:
         return
+
+    # Запоминаем сообщения из каналов сервера в общую ленту
+    if message.guild is not None and message.content:
+        server_feed.append(
+            f"[#{message.channel.name}] {message.author.display_name}: {message.content}"
+        )
 
     is_dm = isinstance(message.channel, discord.DMChannel)
     is_mentioned = bot.user in message.mentions
