@@ -1,59 +1,68 @@
+import json
 import os
+import socket
 import threading
+import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import discord
-from google import genai
-from google.genai import types
 
 # 1. Переменные окружения
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 MY_USER_ID = os.getenv("MY_USER_ID")
 PORT = int(os.getenv("PORT", 8100))
+HOST = os.getenv("IP", "0.0.0.0")
 
-# 2. Инициализация клиента Gemini под ключи формата AQ... (через Bearer-заголовок)
-ai_client = genai.Client(
-    http_options=types.HttpOptions(
-        headers={"Authorization": f"Bearer {GEMINI_API_KEY}"}
-    )
-)
-
-# Характер Юми (можешь поправить текст под себя)
+# Характер Юми
 SYSTEM_PROMPT = (
     "Тебя зовут Юми (Yumi). Ты — живая, остроумная, немного дерзкая и дружелюбная "
     "собеседница в Discord. Общайся на «ты», легко, естественно, без официоза, канцелярита "
     "и длинных лекций. Отвечай по делу и в разговорном стиле."
 )
 
-# Простая память последних сообщений для каждого чата/пользователя
 chat_history = {}
 MAX_HISTORY = 12
 
 
-def ask_gemini(channel_id: int, user_name: str, text: str) -> str:
+def ask_openrouter(channel_id: int, user_name: str, text: str) -> str:
     history = chat_history.setdefault(channel_id, [])
-    history.append(f"{user_name}: {text}")
+    history.append({"role": "user", "content": f"{user_name}: {text}"})
     if len(history) > MAX_HISTORY:
         history[:] = history[-MAX_HISTORY:]
 
-    prompt = "\n".join(history)
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history
 
-    response = ai_client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
-            temperature=0.85,
-        ),
+    payload = json.dumps({
+        "model": "openrouter/free",
+        "messages": messages,
+        "temperature": 0.85,
+        "max_tokens": 800,
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        "https://openrouter.ai/api/v1/chat/completions",
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://akeno.alwaysdata.net",
+            "X-Title": "Yumi Discord Bot",
+        },
     )
 
-    reply_text = (response.text or "Хм, мысли запутались, повтори ещё раз.").strip()
-    history.append(f"Yumi: {reply_text}")
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        reply_text = data["choices"][0]["message"]["content"].strip()
+
+    if not reply_text:
+        reply_text = "Хм, мысли запутались, повтори ещё раз."
+
+    history.append({"role": "assistant", "content": reply_text})
     return reply_text
 
 
-# 3. Мини-веб-сервер для Alwaysdata (чтобы сайт отвечал 200 OK на порту 8100)
+# 2. Мини-веб-сервер для Alwaysdata с поддержкой IPv6
 class KeepAliveHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -65,12 +74,17 @@ class KeepAliveHandler(BaseHTTPRequestHandler):
         pass
 
 
+class HTTPServerV6(HTTPServer):
+    address_family = socket.AF_INET6
+
+
 def start_web_server():
-    server = HTTPServer(("::", PORT), KeepAliveHandler)
+    server_cls = HTTPServerV6 if ":" in HOST else HTTPServer
+    server = server_cls((HOST, PORT), KeepAliveHandler)
     server.serve_forever()
 
 
-# 4. Настройка Discord-бота
+# 3. Настройка Discord-бота
 intents = discord.Intents.default()
 intents.message_content = True
 
@@ -100,13 +114,12 @@ async def on_message(message: discord.Message):
     async with message.channel.typing():
         reply = await bot.loop.run_in_executor(
             None,
-            ask_gemini,
+            ask_openrouter,
             message.channel.id,
             message.author.display_name,
             clean_text,
         )
 
-    # Discord ограничивает сообщения до 2000 символов
     for i in range(0, len(reply), 1950):
         await message.reply(reply[i : i + 1950], mention_author=False)
 
