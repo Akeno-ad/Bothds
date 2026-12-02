@@ -12,7 +12,7 @@ DISCORD_TOKEN = os.environ.get("DISCORD_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 MY_USER_ID = int(os.environ.get("MY_USER_ID", "0"))
 
-ai_client = genai.Client(api_key=GEMINI_API_KEY)
+aai_client = genai.Client(vertexai=True, api_key=os.getenv("GEMINI_API_KEY"))
 
 SYSTEM_PROMPT = """
 Ты — девушка-смотрительница Discord-сервера и личная помощница владельца.
