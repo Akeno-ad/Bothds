@@ -20,10 +20,17 @@ import discord
 from gtts import gTTS
 
 try:
+    import davey
+except Exception:
+    davey = None
+
+try:
     from discord.ext import voice_recv
+    from discord.ext.voice_recv import opus as vr_opus
     HAS_VOICE_RECV = True
 except Exception:
     voice_recv = None
+    vr_opus = None
     HAS_VOICE_RECV = False
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
@@ -40,6 +47,34 @@ MEMORY_FILE = os.path.join(BASE_DIR, "memory.json")
 FFMPEG_BIN = os.path.expanduser("~/.local/bin/ffmpeg")
 if not os.path.exists(FFMPEG_BIN):
     FFMPEG_BIN = "ffmpeg"
+
+# Патч для DAVE-шифрования в discord-ext-voice-recv
+if HAS_VOICE_RECV and vr_opus is not None:
+    _orig_decode_packet = vr_opus.PacketDecoder._decode_packet
+
+    def _dave_decode_packet(self, packet):
+        raw = packet.decrypted_data
+        if raw and getattr(self, "ssrc", None) is not None:
+            try:
+                vc = getattr(self, "_vc_ref", None)
+                conn = getattr(vc, "_connection", None) if vc else None
+                dave_sess = getattr(conn, "dave_session", None) if conn else None
+                user_id = conn._get_user_id_from_ssrc(self.ssrc) if (conn and hasattr(conn, "_get_user_id_from_ssrc")) else None
+                if user_id is None and vc and hasattr(vc, "_ssrc_to_id"):
+                    user_id = vc._ssrc_to_id.get(self.ssrc)
+                if dave_sess is not None and user_id is not None and davey is not None:
+                    decrypted = dave_sess.decrypt(user_id, davey.MediaType.audio, bytes(raw))
+                    if decrypted:
+                        packet.decrypted_data = decrypted
+            except Exception:
+                pass
+        try:
+            return _orig_decode_packet(self, packet)
+        except Exception:
+            # Возвращаем тишину (20мс 48kHz stereo = 3840 байт), чтобы Router не умирал на единичном битом пакете
+            return packet, b"\x00" * 3840
+
+    vr_opus.PacketDecoder._decode_packet = _dave_decode_packet
 
 SYSTEM_PROMPT = (
     "Ты — Юми, обычная девчонка в Discord, не ИИ и не бот-помощник. "
@@ -391,6 +426,11 @@ async def voice_session_loop(guild_id: int):
         if vc is None or not vc.is_connected():
             voice_sessions.pop(guild_id, None)
             break
+
+        # Прокидываем ссылку на vc в декодеры для DAVE-расшифровки
+        if HAS_VOICE_RECV and getattr(vc, "_reader", None) and getattr(vc._reader, "router", None):
+            for dec in getattr(vc._reader.router, "decoders", {}).values():
+                dec._vc_ref = vc
 
         humans = [m for m in vc.channel.members if not m.bot]
         if humans:
