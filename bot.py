@@ -2,6 +2,7 @@ import asyncio
 import functools
 import io
 import json
+import math
 import os
 import random
 import re
@@ -52,30 +53,6 @@ if not os.path.exists(FFMPEG_BIN):
     FFMPEG_BIN = "ffmpeg"
 
 VOICE_TRIGGER_WORDS = ("юми", "юмы", "юме", "юму", "юля", "юни", "yumi")
-
-# Генераторы звуков через FFmpeg lavfi (без внешних файлов)
-JAZZ_PRESETS = [
-    # 1. Классический сочный раскатистый
-    (
-        "aevalsrc=exprs='(0.75*sin(2*PI*(95-35*t)*t+5*sin(2*PI*38*t))+0.45*random(0))*exp(-1.1*t)*(1+0.4*sin(2*PI*22*t))':d=1.6:s=48000",
-        "lowpass=f=480,bass=g=14:f=95,volume=1.8",
-    ),
-    # 2. Короткий резкий шлепок
-    (
-        "aevalsrc=exprs='(0.85*sin(2*PI*(125-65*t)*t+6*sin(2*PI*48*t))+0.5*random(0))*exp(-2.8*t)':d=0.75:s=48000",
-        "lowpass=f=560,bass=g=16:f=110,volume=1.9",
-    ),
-    # 3. Затяжной с переливами (пулемётная очередь)
-    (
-        "aevalsrc=exprs='(0.7*sin(2*PI*(82-18*t+14*sin(2*PI*9*t))*t+5*sin(2*PI*33*t))+0.4*random(0))*exp(-0.7*t)*abs(sin(2*PI*11*t))':d=2.3:s=48000",
-        "lowpass=f=430,bass=g=15:f=85,volume=1.8",
-    ),
-    # 4. Пискляво-вибрирующий с резким обрывом
-    (
-        "aevalsrc=exprs='(0.8*sin(2*PI*(145-40*t)*t+7*sin(2*PI*55*t))+0.35*random(0))*exp(-1.7*t)':d=1.1:s=48000",
-        "lowpass=f=640,bass=g=12:f=120,volume=1.8",
-    ),
-]
 
 # Патч для DAVE-шифрования в discord-ext-voice-recv
 if HAS_VOICE_RECV and vr_opus is not None:
@@ -192,7 +169,7 @@ def _call_chat_api(url: str, api_key: str, model: str, messages: list, extra_hea
     return re.sub(r"<think>.*?</think>", "", raw_content, flags=re.DOTALL).strip()
 
 
-def ask_llm(channel_id: int, user_name: str, text: str, image_urls: list = None, extra_instruction: str = "", fast_voice: bool = False) -> str:
+def ask_llm(channel_id: int, user_name: str, text: str, image_urls: list = None, extra_instruction: str = "") -> str:
     history = chat_history.setdefault(channel_id, [])
 
     if image_urls:
@@ -226,18 +203,8 @@ def ask_llm(channel_id: int, user_name: str, text: str, image_urls: list = None,
     reply_text = ""
     last_err = None
 
-    if fast_voice and GROQ_API_KEY and not image_urls:
-        try:
-            reply_text = _call_chat_api(
-                "https://api.groq.com/openai/v1/chat/completions",
-                GROQ_API_KEY,
-                "llama-3.3-70b-versatile",
-                messages,
-            )
-        except Exception as e:
-            last_err = e
-
-    if not reply_text:
+    # Основной провайдер — OpenRouter
+    if OPENROUTER_API_KEY:
         or_headers = {
             "HTTP-Referer": "https://akeno.alwaysdata.net",
             "X-Title": "Yumi Discord Bot",
@@ -260,6 +227,18 @@ def ask_llm(channel_id: int, user_name: str, text: str, image_urls: list = None,
                     break
             except Exception as e:
                 last_err = e
+
+    # Резервный вариант через Groq, если OpenRouter не ответил
+    if not reply_text and GROQ_API_KEY and not image_urls:
+        try:
+            reply_text = _call_chat_api(
+                "https://api.groq.com/openai/v1/chat/completions",
+                GROQ_API_KEY,
+                "llama-3.3-70b-versatile",
+                messages,
+            )
+        except Exception as e:
+            last_err = e
 
     if not reply_text:
         reply_text = f"Чёт я подвисла, повтори ещё раз ({last_err or 'пустой ответ'})."
@@ -389,6 +368,51 @@ async def speak_in_vc(vc: discord.VoiceClient, text: str, voice_lock: asyncio.Lo
                     pass
 
 
+def _generate_jazz_wav(path: str):
+    sample_rate = 48000
+    preset = random.randint(1, 4)
+    duration = {1: 1.5, 2: 0.7, 3: 2.2, 4: 1.1}[preset]
+    total_samples = int(sample_rate * duration)
+
+    frames = bytearray()
+    phase = 0.0
+    for i in range(total_samples):
+        t = i / sample_rate
+        if preset == 1:
+            # Сочный раскатистый
+            freq = max(35.0, 95.0 - 35.0 * t + 18.0 * math.sin(2 * math.pi * 36.0 * t))
+            env = math.exp(-1.1 * t) * (1.0 + 0.45 * math.sin(2 * math.pi * 21.0 * t))
+        elif preset == 2:
+            # Короткий резкий шлепок
+            freq = max(40.0, 130.0 - 70.0 * t + 22.0 * math.sin(2 * math.pi * 45.0 * t))
+            env = math.exp(-3.0 * t)
+        elif preset == 3:
+            # Затяжной с переливами
+            freq = max(35.0, 82.0 - 15.0 * t + 16.0 * math.sin(2 * math.pi * 10.0 * t) + 15.0 * math.sin(2 * math.pi * 32.0 * t))
+            env = math.exp(-0.65 * t) * abs(math.sin(2 * math.pi * 11.0 * t))
+        else:
+            # Вибрирующий с обрывом
+            freq = max(45.0, 145.0 - 40.0 * t + 25.0 * math.sin(2 * math.pi * 52.0 * t))
+            env = math.exp(-1.6 * t)
+
+        phase += 2.0 * math.pi * freq / sample_rate
+        raw = (
+            0.65 * math.sin(phase)
+            + 0.35 * math.sin(2.0 * phase)
+            + 0.25 * math.sin(3.0 * phase)
+            + 0.18 * random.uniform(-1.0, 1.0)
+        )
+        val = max(-1.0, min(1.0, raw * env * 1.4))
+        sample_int = int(val * 32767)
+        frames.extend(struct.pack("<hh", sample_int, sample_int))
+
+    with wave.open(path, "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(bytes(frames))
+
+
 async def play_jazz_in_vc(vc: discord.VoiceClient, voice_lock: asyncio.Lock):
     if vc is None or not vc.is_connected():
         return
@@ -396,8 +420,11 @@ async def play_jazz_in_vc(vc: discord.VoiceClient, voice_lock: asyncio.Lock):
     async with voice_lock:
         if not vc.is_connected():
             return
-        expr, af = random.choice(JAZZ_PRESETS)
+        tmp_wav = os.path.join(tempfile.gettempdir(), f"yumi_jazz_{uuid.uuid4().hex}.wav")
         try:
+            await bot.loop.run_in_executor(None, _generate_jazz_wav, tmp_wav)
+            print(f"[Jazz ready] bytes={os.path.getsize(tmp_wav)}")
+
             done_event = asyncio.Event()
 
             def _after(err):
@@ -408,16 +435,17 @@ async def play_jazz_in_vc(vc: discord.VoiceClient, voice_lock: asyncio.Lock):
             if vc.is_playing():
                 vc.stop()
 
-            source = discord.FFmpegPCMAudio(
-                expr,
-                executable=FFMPEG_BIN,
-                before_options="-f lavfi",
-                options=f'-af "{af}"',
-            )
+            source = discord.FFmpegPCMAudio(tmp_wav, executable=FFMPEG_BIN)
             vc.play(source, after=_after)
             await asyncio.wait_for(done_event.wait(), timeout=10)
         except Exception as e:
             print(f"[Jazz error] {e}")
+        finally:
+            if os.path.exists(tmp_wav):
+                try:
+                    os.remove(tmp_wav)
+                except Exception:
+                    pass
 
 
 class KeepAliveHandler(BaseHTTPRequestHandler):
@@ -578,7 +606,6 @@ async def voice_session_loop(guild_id: int):
                     main_text,
                     None,
                     "Сейчас вы общаетесь в ГОЛОСОВОМ канале Discord вживую и тебя позвали по имени! Ответь максимально коротко (1–2 разговорные фразы, без эмодзи и скобок), чтобы это естественно звучало вслух.",
-                    True,
                 )
                 reply = re.sub(r"\[SAY:\s*.*?\]", "", reply, flags=re.IGNORECASE | re.DOTALL).strip()
                 if reply:
