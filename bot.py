@@ -379,19 +379,15 @@ def _generate_jazz_wav(path: str):
     for i in range(total_samples):
         t = i / sample_rate
         if preset == 1:
-            # Сочный раскатистый
             freq = max(35.0, 95.0 - 35.0 * t + 18.0 * math.sin(2 * math.pi * 36.0 * t))
             env = math.exp(-1.1 * t) * (1.0 + 0.45 * math.sin(2 * math.pi * 21.0 * t))
         elif preset == 2:
-            # Короткий резкий шлепок
             freq = max(40.0, 130.0 - 70.0 * t + 22.0 * math.sin(2 * math.pi * 45.0 * t))
             env = math.exp(-3.0 * t)
         elif preset == 3:
-            # Затяжной с переливами
             freq = max(35.0, 82.0 - 15.0 * t + 16.0 * math.sin(2 * math.pi * 10.0 * t) + 15.0 * math.sin(2 * math.pi * 32.0 * t))
             env = math.exp(-0.65 * t) * abs(math.sin(2 * math.pi * 11.0 * t))
         else:
-            # Вибрирующий с обрывом
             freq = max(45.0, 145.0 - 40.0 * t + 25.0 * math.sin(2 * math.pi * 52.0 * t))
             env = math.exp(-1.6 * t)
 
@@ -630,7 +626,7 @@ async def join_voice_channel(channel: discord.VoiceChannel, text_channel: discor
         await old["vc"].disconnect(force=True)
 
     try:
-        if HAS_VOICE_RECV:
+        if HAS_VOICE_RECV and not silent_entry:
             vc = await channel.connect(cls=voice_recv.VoiceRecvClient, self_deaf=False)
         else:
             vc = await channel.connect(self_deaf=False)
@@ -649,7 +645,7 @@ async def join_voice_channel(channel: discord.VoiceChannel, text_channel: discor
     }
     voice_sessions[guild_id] = session
 
-    if HAS_VOICE_RECV:
+    if HAS_VOICE_RECV and not silent_entry:
         vc.listen(YumiAudioSink(session))
 
     bot.loop.create_task(voice_session_loop(guild_id))
