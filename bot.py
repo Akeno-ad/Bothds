@@ -71,7 +71,6 @@ if HAS_VOICE_RECV and vr_opus is not None:
         try:
             return _orig_decode_packet(self, packet)
         except Exception:
-            # Возвращаем тишину (20мс 48kHz stereo = 3840 байт), чтобы Router не умирал на единичном битом пакете
             return packet, b"\x00" * 3840
 
     vr_opus.PacketDecoder._decode_packet = _dave_decode_packet
@@ -643,7 +642,11 @@ async def on_message(message: discord.Message):
                 await message.reply("Так ты сам сначала в голосовой канал зайди, куда мне залетать-то?", mention_author=False)
             return
 
-        if any(w in content_lower for w in ("выйди из войса", "выходи из войса", "ливай с войса", "уйди из войса", "отключись от войса")):
+        if any(w in content_lower for w in (
+            "выйди из войса", "выходи из войса", "ливай с войса", "уйди из войса", "отключись от войса",
+            "выйди с канала", "выйти с канала", "выйди с сервера", "выйти с сервера",
+            "выйди отсюда", "уйди отсюда", "ливай", "отключись"
+        )):
             for gid, sess in list(voice_sessions.items()):
                 vc = sess.get("vc")
                 if vc and vc.is_connected():
