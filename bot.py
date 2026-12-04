@@ -6,7 +6,6 @@ import random
 import re
 import socket
 import struct
-import subprocess
 import tempfile
 import threading
 import time
@@ -21,20 +20,12 @@ import discord
 from gtts import gTTS
 
 try:
-    import edge_tts
-    HAS_EDGE_TTS = True
-except Exception:
-    edge_tts = None
-    HAS_EDGE_TTS = False
-
-try:
     from discord.ext import voice_recv
     HAS_VOICE_RECV = True
 except Exception:
     voice_recv = None
     HAS_VOICE_RECV = False
 
-# 1. Переменные окружения и пути
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
@@ -50,9 +41,6 @@ FFMPEG_BIN = os.path.expanduser("~/.local/bin/ffmpeg")
 if not os.path.exists(FFMPEG_BIN):
     FFMPEG_BIN = "ffmpeg"
 
-TTS_VOICE = "ru-RU-DariyaNeural"
-
-# Характер Юми
 SYSTEM_PROMPT = (
     "Ты — Юми, обычная девчонка в Discord, не ИИ и не бот-помощник. "
     "Общайся максимально просто, живо и на «ты», как своя в доску подруга в переписке. "
@@ -109,7 +97,6 @@ def save_memory(fact: str):
                 json.dump(items, f, ensure_ascii=False, indent=2)
 
 
-# 2. Запросы к LLM (Groq для мгновенного войса + OpenRouter)
 def _call_chat_api(url: str, api_key: str, model: str, messages: list, extra_headers: dict = None) -> str:
     payload = json.dumps({
         "model": model,
@@ -169,7 +156,6 @@ def ask_llm(channel_id: int, user_name: str, text: str, image_urls: list = None,
     reply_text = ""
     last_err = None
 
-    # Для войса сначала пробуем мгновенный Groq (отвечает за ~0.3 сек), если нет картинок
     if fast_voice and GROQ_API_KEY and not image_urls:
         try:
             reply_text = _call_chat_api(
@@ -220,7 +206,6 @@ def ask_llm(channel_id: int, user_name: str, text: str, image_urls: list = None,
     return reply_text
 
 
-# 3. Распознавание речи (Groq Whisper) и озвучка (gTTS + FFmpeg тембр)
 def transcribe_pcm_groq(pcm_bytes: bytes) -> str:
     if not GROQ_API_KEY or len(pcm_bytes) < 38400:
         return ""
@@ -302,7 +287,6 @@ async def speak_in_vc(vc: discord.VoiceClient, text: str, voice_lock: asyncio.Lo
             return
         tmp_mp3 = os.path.join(tempfile.gettempdir(), f"yumi_{uuid.uuid4().hex}.mp3")
         try:
-            # Генерируем через gTTS (не блокируется на Alwaysdata) + чуть ускоряем через FFmpeg для живости
             await bot.loop.run_in_executor(None, _generate_gtts_file, clean, tmp_mp3)
 
             done_event = asyncio.Event()
@@ -332,8 +316,374 @@ async def speak_in_vc(vc: discord.VoiceClient, text: str, voice_lock: asyncio.Lo
                     pass
 
 
-# 4. Мини-веб-сервер для Alwaysdata (IPv6 + cron-job.org)
 class KeepAliveHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
-        self.send_header("Content-
+        self.send_header("Content-type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write("Yumi is online!".encode("utf-8"))
+
+    def log_message(self, format, *args):
+        pass
+
+
+class HTTPServerV6(HTTPServer):
+    address_family = socket.AF_INET6
+
+
+def start_web_server():
+    server_cls = HTTPServerV6 if ":" in HOST else HTTPServer
+    server = server_cls((HOST, PORT), KeepAliveHandler)
+    server.serve_forever()
+
+
+intents = discord.Intents.default()
+intents.message_content = True
+intents.members = True
+intents.voice_states = True
+
+bot = discord.Client(intents=intents)
+voice_sessions = {}
+
+
+if HAS_VOICE_RECV:
+    class YumiAudioSink(voice_recv.AudioSink):
+        def __init__(self, session: dict):
+            super().__init__()
+            self.session = session
+
+        def wants_opus(self) -> bool:
+            return False
+
+        def write(self, user, data):
+            if user is None or user.bot:
+                return
+            vc = self.session.get("vc")
+            if vc and vc.is_playing():
+                return
+
+            uid = user.id
+            buffers = self.session["buffers"]
+            last_spoke = self.session["last_spoke"]
+            names = self.session["names"]
+
+            names[uid] = user.display_name
+            buf = buffers.setdefault(uid, bytearray())
+            buf.extend(data.pcm)
+            last_spoke[uid] = time.time()
+
+            if len(buf) > 48000 * 4 * 12:
+                del buf[: 48000 * 4 * 2]
+
+        def cleanup(self):
+            pass
+
+
+async def voice_session_loop(guild_id: int):
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        await asyncio.sleep(0.35)
+        session = voice_sessions.get(guild_id)
+        if not session:
+            break
+
+        vc = session.get("vc")
+        if vc is None or not vc.is_connected():
+            voice_sessions.pop(guild_id, None)
+            break
+
+        humans = [m for m in vc.channel.members if not m.bot]
+        if humans:
+            session["empty_since"] = None
+        else:
+            if session.get("empty_since") is None:
+                session["empty_since"] = time.time()
+            elif time.time() - session["empty_since"] > 120:
+                await vc.disconnect(force=True)
+                voice_sessions.pop(guild_id, None)
+                break
+
+        if vc.is_playing() or session.get("processing"):
+            continue
+
+        now = time.time()
+        ready_uids = []
+        for uid, ts in list(session["last_spoke"].items()):
+            buf = session["buffers"].get(uid)
+            if buf and len(buf) > 38400 and (now - ts) >= 1.15:
+                ready_uids.append(uid)
+
+        if not ready_uids:
+            continue
+
+        session["processing"] = True
+        try:
+            utterances = []
+            for uid in ready_uids:
+                raw_pcm = bytes(session["buffers"].pop(uid, b""))
+                session["last_spoke"].pop(uid, None)
+                user_name = session["names"].get(uid, "Участник")
+
+                heard_text = await bot.loop.run_in_executor(None, transcribe_pcm_groq, raw_pcm)
+                if heard_text and len(heard_text.strip()) >= 2:
+                    print(f"[Voice heard] {user_name}: {heard_text}")
+                    utterances.append((user_name, heard_text.strip()))
+                    server_feed.append(f"[Войс #{vc.channel.name}] {user_name}: {heard_text.strip()}")
+
+            if utterances:
+                combined = "\n".join(f"{name}: {txt}" for name, txt in utterances)
+                main_speaker = utterances[-1][0]
+                main_text = utterances[-1][1] if len(utterances) == 1 else combined
+
+                reply = await bot.loop.run_in_executor(
+                    None,
+                    ask_llm,
+                    vc.channel.id,
+                    main_speaker,
+                    main_text,
+                    None,
+                    "Сейчас вы общаетесь в ГОЛОСОВОМ канале Discord вживую! Ответь максимально коротко (1–2 разговорные фразы, без эмодзи и скобок), чтобы это естественно звучало вслух.",
+                    True,
+                )
+                reply = re.sub(r"\[SAY:\s*.*?\]", "", reply, flags=re.IGNORECASE | re.DOTALL).strip()
+                if reply:
+                    print(f"[Voice reply] Yumi: {reply}")
+                    server_feed.append(f"[Войс #{vc.channel.name}] Yumi: {reply}")
+                    await speak_in_vc(vc, reply, session["lock"])
+        except Exception as e:
+            print(f"[Voice loop error] {e}")
+        finally:
+            session["processing"] = False
+
+
+async def join_voice_channel(channel: discord.VoiceChannel, text_channel: discord.abc.Messageable):
+    guild_id = channel.guild.id
+
+    if not GROQ_API_KEY:
+        await text_channel.send("Добавь `GROQ_API_KEY` в переменные на Alwaysdata, чтобы я могла слышать микрофоны в войсе!")
+        return
+
+    old = voice_sessions.pop(guild_id, None)
+    if old and old.get("vc") and old["vc"].is_connected():
+        await old["vc"].disconnect(force=True)
+
+    try:
+        if HAS_VOICE_RECV:
+            vc = await channel.connect(cls=voice_recv.VoiceRecvClient, self_deaf=False)
+        else:
+            vc = await channel.connect(self_deaf=False)
+    except Exception as e:
+        await text_channel.send(f"Не смогла залететь в войс: `{e}`")
+        return
+
+    session = {
+        "vc": vc,
+        "buffers": {},
+        "last_spoke": {},
+        "names": {},
+        "lock": asyncio.Lock(),
+        "processing": False,
+        "empty_since": None,
+    }
+    voice_sessions[guild_id] = session
+
+    if HAS_VOICE_RECV:
+        vc.listen(YumiAudioSink(session))
+
+    bot.loop.create_task(voice_session_loop(guild_id))
+    await speak_in_vc(vc, "Йоу, я залетела. Чё обсуждаем?", session["lock"])
+
+
+def _find_main_channel():
+    if MAIN_CHANNEL_ID and MAIN_CHANNEL_ID.isdigit():
+        ch = bot.get_channel(int(MAIN_CHANNEL_ID))
+        if isinstance(ch, discord.TextChannel):
+            return ch
+
+    for guild in bot.guilds:
+        preferred = ("основной", "общий", "чат", "general", "chat", "флуд")
+        for ch in guild.text_channels:
+            if ch.permissions_for(guild.me).send_messages and any(p in ch.name.lower() for p in preferred):
+                return ch
+        for ch in guild.text_channels:
+            if ch.permissions_for(guild.me).send_messages:
+                return ch
+    return None
+
+
+async def evening_quiet_watcher():
+    global last_quiet_poke_date
+    await bot.wait_until_ready()
+    kyiv_tz = timezone(timedelta(hours=2))
+
+    while not bot.is_closed():
+        await asyncio.sleep(1200)
+        now_local = datetime.now(kyiv_tz)
+        today_str = now_local.strftime("%Y-%m-%d")
+
+        if 18 <= now_local.hour <= 23 and last_quiet_poke_date != today_str:
+            idle_seconds = time.time() - last_server_msg_time
+            if idle_seconds >= 7200:
+                channel = _find_main_channel()
+                if channel is not None:
+                    last_quiet_poke_date = today_str
+                    try:
+                        async with channel.typing():
+                            msg_text = await bot.loop.run_in_executor(
+                                None,
+                                ask_llm,
+                                channel.id,
+                                "Система",
+                                "На сервере уже больше двух часов никто ничего не пишет, хотя сейчас вечер.",
+                                None,
+                                "Тебе скучно, потому что вечером в чате гробовая тишина. Вкинь короткое живое сообщение в общий чат в духе: почему так тихо, мы чё поиграть не можем или все уснули?",
+                            )
+                        msg_text = re.sub(r"\[SAY:\s*.*?\]", "", msg_text, flags=re.IGNORECASE | re.DOTALL).strip()
+                        if msg_text:
+                            await channel.send(msg_text)
+                    except Exception:
+                        pass
+
+
+@bot.event
+async def on_ready():
+    print(f"Бот запущен как {bot.user} (ID: {bot.user.id}) | voice_recv={HAS_VOICE_RECV}")
+
+    await bot.change_presence(
+        status=discord.Status.online,
+        activity=discord.Activity(type=discord.ActivityType.watching, name="за чатом 👀"),
+    )
+
+    loaded = []
+    for guild in bot.guilds:
+        for ch in guild.text_channels:
+            perms = ch.permissions_for(guild.me)
+            if perms.read_messages and perms.read_message_history:
+                try:
+                    async for msg in ch.history(limit=8):
+                        if not msg.author.bot and msg.content:
+                            loaded.append((msg.created_at, f"[#{ch.name}] {msg.author.display_name}: {msg.content}"))
+                except Exception:
+                    pass
+
+    loaded.sort(key=lambda x: x[0])
+    server_feed.clear()
+    for _, line in loaded[-35:]:
+        server_feed.append(line)
+
+    bot.loop.create_task(evening_quiet_watcher())
+
+
+@bot.event
+async def on_message(message: discord.Message):
+    global last_server_msg_time, last_spontaneous_reply_time
+
+    if message.author.bot:
+        return
+
+    is_dm = isinstance(message.channel, discord.DMChannel)
+    is_mentioned = bot.user in message.mentions
+    content_lower = (message.content or "").lower()
+
+    if is_dm or is_mentioned or "юми" in content_lower:
+        if any(w in content_lower for w in ("зайди в войс", "заходи в войс", "залетай в войс", "иди в войс", "в войс")):
+            target_vc = None
+            if not is_dm and getattr(message.author, "voice", None) and message.author.voice.channel:
+                target_vc = message.author.voice.channel
+            else:
+                for g in bot.guilds:
+                    member = g.get_member(message.author.id)
+                    if member and member.voice and member.voice.channel:
+                        target_vc = member.voice.channel
+                        break
+            if target_vc:
+                await message.reply("Ща залечу!", mention_author=False)
+                await join_voice_channel(target_vc, message.channel)
+            else:
+                await message.reply("Так ты сам сначала в голосовой канал зайди, куда мне залетать-то?", mention_author=False)
+            return
+
+        if any(w in content_lower for w in ("выйди из войса", "выходи из войса", "ливай с войса", "уйди из войса", "отключись от войса")):
+            for gid, sess in list(voice_sessions.items()):
+                vc = sess.get("vc")
+                if vc and vc.is_connected():
+                    await vc.disconnect(force=True)
+                voice_sessions.pop(gid, None)
+            await message.reply("Всё, вышла.", mention_author=False)
+            return
+
+    image_urls = [
+        att.url for att in message.attachments
+        if (att.content_type and att.content_type.startswith("image/"))
+        or att.filename.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))
+    ]
+
+    if not is_dm and message.guild is not None:
+        last_server_msg_time = time.time()
+        if message.content:
+            server_feed.append(
+                f"[#{message.channel.name}] {message.author.display_name}: {message.content}"
+            )
+
+        if not is_mentioned and len(message.content or "") > 3 and random.random() < 0.08:
+            try:
+                await message.add_reaction(random.choice(["💀", "🔥", "👀", "😂", "👍", "🤡"]))
+            except Exception:
+                pass
+
+    should_reply = is_dm or is_mentioned
+    extra_hint = ""
+
+    if not should_reply and not is_dm:
+        now = time.time()
+        name_called = bool(re.search(r"\bюми\b", content_lower))
+        bored_chime = (
+            len(message.content or "") >= 8
+            and (now - last_spontaneous_reply_time) > 600
+            and random.random() < 0.12
+        )
+        if name_called or bored_chime:
+            should_reply = True
+            last_spontaneous_reply_time = now
+            if bored_chime and not name_called:
+                extra_hint = "Тебя напрямую не пинговали, ты просто читала чат, стало скучно и решила вкинуть короткий комментарий в тему разговора."
+
+    if not should_reply:
+        return
+
+    clean_text = (message.content or "").replace(f"<@{bot.user.id}>", "").replace(f"<@!{bot.user.id}>", "").strip()
+    if not clean_text:
+        clean_text = "Что на этой картинке? Прокомментируй." if image_urls else "Привет!"
+
+    async with message.channel.typing():
+        reply = await bot.loop.run_in_executor(
+            None,
+            ask_llm,
+            message.channel.id,
+            message.author.display_name,
+            clean_text,
+            image_urls,
+            extra_hint,
+        )
+
+    say_matches = re.findall(r"\[SAY:\s*(.*?)\]", reply, flags=re.IGNORECASE | re.DOTALL)
+    reply = re.sub(r"\[SAY:\s*.*?\]", "", reply, flags=re.IGNORECASE | re.DOTALL).strip()
+
+    if say_matches and is_dm and str(message.author.id) == str(MY_USER_ID):
+        target_ch = _find_main_channel()
+        if target_ch is not None:
+            for to_say in say_matches:
+                if to_say.strip():
+                    await target_ch.send(to_say.strip())
+                    server_feed.append(f"[#{target_ch.name}] Yumi: {to_say.strip()}")
+
+    if not reply:
+        reply = "Сделано, закинула в чат."
+
+    for i in range(0, len(reply), 1950):
+        await message.reply(reply[i : i + 1950], mention_author=False)
+
+
+if __name__ == "__main__":
+    threading.Thread(target=start_web_server, daemon=True).start()
+    bot.run(DISCORD_TOKEN)
