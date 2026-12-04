@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import io
 import json
 import os
@@ -18,6 +19,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import discord
 from gtts import gTTS
+
+print = functools.partial(print, flush=True)
 
 try:
     import davey
@@ -48,20 +51,53 @@ FFMPEG_BIN = os.path.expanduser("~/.local/bin/ffmpeg")
 if not os.path.exists(FFMPEG_BIN):
     FFMPEG_BIN = "ffmpeg"
 
+VOICE_TRIGGER_WORDS = ("юми", "юмы", "юме", "юму", "юля", "юни", "yumi")
+
+# Генераторы звуков через FFmpeg lavfi (без внешних файлов)
+JAZZ_PRESETS = [
+    # 1. Классический сочный раскатистый
+    (
+        "aevalsrc=exprs='(0.75*sin(2*PI*(95-35*t)*t+5*sin(2*PI*38*t))+0.45*random(0))*exp(-1.1*t)*(1+0.4*sin(2*PI*22*t))':d=1.6:s=48000",
+        "lowpass=f=480,bass=g=14:f=95,volume=1.8",
+    ),
+    # 2. Короткий резкий шлепок
+    (
+        "aevalsrc=exprs='(0.85*sin(2*PI*(125-65*t)*t+6*sin(2*PI*48*t))+0.5*random(0))*exp(-2.8*t)':d=0.75:s=48000",
+        "lowpass=f=560,bass=g=16:f=110,volume=1.9",
+    ),
+    # 3. Затяжной с переливами (пулемётная очередь)
+    (
+        "aevalsrc=exprs='(0.7*sin(2*PI*(82-18*t+14*sin(2*PI*9*t))*t+5*sin(2*PI*33*t))+0.4*random(0))*exp(-0.7*t)*abs(sin(2*PI*11*t))':d=2.3:s=48000",
+        "lowpass=f=430,bass=g=15:f=85,volume=1.8",
+    ),
+    # 4. Пискляво-вибрирующий с резким обрывом
+    (
+        "aevalsrc=exprs='(0.8*sin(2*PI*(145-40*t)*t+7*sin(2*PI*55*t))+0.35*random(0))*exp(-1.7*t)':d=1.1:s=48000",
+        "lowpass=f=640,bass=g=12:f=120,volume=1.8",
+    ),
+]
+
 # Патч для DAVE-шифрования в discord-ext-voice-recv
 if HAS_VOICE_RECV and vr_opus is not None:
     _orig_decode_packet = vr_opus.PacketDecoder._decode_packet
 
     def _dave_decode_packet(self, packet):
         raw = packet.decrypted_data
-        if raw and getattr(self, "ssrc", None) is not None:
+        ssrc = getattr(self, "ssrc", None) or getattr(packet, "ssrc", None)
+        if raw and ssrc is not None:
             try:
                 vc = getattr(self, "_vc_ref", None)
                 conn = getattr(vc, "_connection", None) if vc else None
                 dave_sess = getattr(conn, "dave_session", None) if conn else None
-                user_id = conn._get_user_id_from_ssrc(self.ssrc) if (conn and hasattr(conn, "_get_user_id_from_ssrc")) else None
-                if user_id is None and vc and hasattr(vc, "_ssrc_to_id"):
-                    user_id = vc._ssrc_to_id.get(self.ssrc)
+                user_id = None
+                if conn and hasattr(conn, "_get_user_id_from_ssrc"):
+                    user_id = conn._get_user_id_from_ssrc(ssrc)
+                if user_id is None and vc is not None:
+                    for obj in (vc, getattr(vc, "ws", None), getattr(vc, "_reader", None)):
+                        mapping = getattr(obj, "_ssrc_to_id", None)
+                        if isinstance(mapping, dict) and ssrc in mapping:
+                            user_id = mapping[ssrc]
+                            break
                 if dave_sess is not None and user_id is not None and davey is not None:
                     decrypted = dave_sess.decrypt(user_id, davey.MediaType.audio, bytes(raw))
                     if decrypted:
@@ -322,6 +358,10 @@ async def speak_in_vc(vc: discord.VoiceClient, text: str, voice_lock: asyncio.Lo
         tmp_mp3 = os.path.join(tempfile.gettempdir(), f"yumi_{uuid.uuid4().hex}.mp3")
         try:
             await bot.loop.run_in_executor(None, _generate_gtts_file, clean, tmp_mp3)
+            file_size = os.path.getsize(tmp_mp3) if os.path.exists(tmp_mp3) else 0
+            print(f"[TTS ready] bytes={file_size} text={clean}")
+            if file_size < 100:
+                return
 
             done_event = asyncio.Event()
 
@@ -336,7 +376,6 @@ async def speak_in_vc(vc: discord.VoiceClient, text: str, voice_lock: asyncio.Lo
             source = discord.FFmpegPCMAudio(
                 tmp_mp3,
                 executable=FFMPEG_BIN,
-                options='-filter:a "atempo=1.14"',
             )
             vc.play(source, after=_after)
             await asyncio.wait_for(done_event.wait(), timeout=35)
@@ -348,6 +387,37 @@ async def speak_in_vc(vc: discord.VoiceClient, text: str, voice_lock: asyncio.Lo
                     os.remove(tmp_mp3)
                 except Exception:
                     pass
+
+
+async def play_jazz_in_vc(vc: discord.VoiceClient, voice_lock: asyncio.Lock):
+    if vc is None or not vc.is_connected():
+        return
+
+    async with voice_lock:
+        if not vc.is_connected():
+            return
+        expr, af = random.choice(JAZZ_PRESETS)
+        try:
+            done_event = asyncio.Event()
+
+            def _after(err):
+                if err:
+                    print(f"[FFmpeg jazz error] {err}")
+                bot.loop.call_soon_threadsafe(done_event.set)
+
+            if vc.is_playing():
+                vc.stop()
+
+            source = discord.FFmpegPCMAudio(
+                expr,
+                executable=FFMPEG_BIN,
+                before_options="-f lavfi",
+                options=f'-af "{af}"',
+            )
+            vc.play(source, after=_after)
+            await asyncio.wait_for(done_event.wait(), timeout=10)
+        except Exception as e:
+            print(f"[Jazz error] {e}")
 
 
 class KeepAliveHandler(BaseHTTPRequestHandler):
@@ -413,6 +483,11 @@ if HAS_VOICE_RECV:
             pass
 
 
+def _has_voice_trigger(text: str) -> bool:
+    low = text.lower()
+    return any(re.search(rf"\b{re.escape(w)}\b", low) for w in VOICE_TRIGGER_WORDS)
+
+
 async def voice_session_loop(guild_id: int):
     await bot.wait_until_ready()
     while not bot.is_closed():
@@ -426,7 +501,6 @@ async def voice_session_loop(guild_id: int):
             voice_sessions.pop(guild_id, None)
             break
 
-        # Прокидываем ссылку на vc в декодеры для DAVE-расшифровки
         if HAS_VOICE_RECV and getattr(vc, "_reader", None) and getattr(vc._reader, "router", None):
             for dec in getattr(vc._reader.router, "decoders", {}).values():
                 dec._vc_ref = vc
@@ -457,7 +531,10 @@ async def voice_session_loop(guild_id: int):
 
         session["processing"] = True
         try:
-            utterances = []
+            triggered_utterances = []
+            leave_requested = False
+            jazz_requested = False
+
             for uid in ready_uids:
                 raw_pcm = bytes(session["buffers"].pop(uid, b""))
                 session["last_spoke"].pop(uid, None)
@@ -465,14 +542,33 @@ async def voice_session_loop(guild_id: int):
 
                 heard_text = await bot.loop.run_in_executor(None, transcribe_pcm_groq, raw_pcm)
                 if heard_text and len(heard_text.strip()) >= 2:
-                    print(f"[Voice heard] {user_name}: {heard_text}")
-                    utterances.append((user_name, heard_text.strip()))
-                    server_feed.append(f"[Войс #{vc.channel.name}] {user_name}: {heard_text.strip()}")
+                    clean_heard = heard_text.strip()
+                    print(f"[Voice heard] {user_name}: {clean_heard}")
+                    server_feed.append(f"[Войс #{vc.channel.name}] {user_name}: {clean_heard}")
 
-            if utterances:
-                combined = "\n".join(f"{name}: {txt}" for name, txt in utterances)
-                main_speaker = utterances[-1][0]
-                main_text = utterances[-1][1] if len(utterances) == 1 else combined
+                    if _has_voice_trigger(clean_heard):
+                        low_h = clean_heard.lower()
+                        if any(w in low_h for w in ("выйди из войса", "выйди с войса", "ливай с войса", "отключись")):
+                            leave_requested = True
+                        elif "навали джаз" in low_h or "джазу" in low_h:
+                            jazz_requested = True
+                        else:
+                            triggered_utterances.append((user_name, clean_heard))
+
+            if leave_requested:
+                await speak_in_vc(vc, "Ладно, бывайте.", session["lock"])
+                await vc.disconnect(force=True)
+                voice_sessions.pop(guild_id, None)
+                break
+
+            if jazz_requested:
+                await play_jazz_in_vc(vc, session["lock"])
+                continue
+
+            if triggered_utterances:
+                combined = "\n".join(f"{name}: {txt}" for name, txt in triggered_utterances)
+                main_speaker = triggered_utterances[-1][0]
+                main_text = triggered_utterances[-1][1] if len(triggered_utterances) == 1 else combined
 
                 reply = await bot.loop.run_in_executor(
                     None,
@@ -481,7 +577,7 @@ async def voice_session_loop(guild_id: int):
                     main_speaker,
                     main_text,
                     None,
-                    "Сейчас вы общаетесь в ГОЛОСОВОМ канале Discord вживую! Ответь максимально коротко (1–2 разговорные фразы, без эмодзи и скобок), чтобы это естественно звучало вслух.",
+                    "Сейчас вы общаетесь в ГОЛОСОВОМ канале Discord вживую и тебя позвали по имени! Ответь максимально коротко (1–2 разговорные фразы, без эмодзи и скобок), чтобы это естественно звучало вслух.",
                     True,
                 )
                 reply = re.sub(r"\[SAY:\s*.*?\]", "", reply, flags=re.IGNORECASE | re.DOTALL).strip()
@@ -495,10 +591,10 @@ async def voice_session_loop(guild_id: int):
             session["processing"] = False
 
 
-async def join_voice_channel(channel: discord.VoiceChannel, text_channel: discord.abc.Messageable):
+async def join_voice_channel(channel: discord.VoiceChannel, text_channel: discord.abc.Messageable, silent_entry: bool = False):
     guild_id = channel.guild.id
 
-    if not GROQ_API_KEY:
+    if not silent_entry and not GROQ_API_KEY:
         await text_channel.send("Добавь `GROQ_API_KEY` в переменные на Alwaysdata, чтобы я могла слышать микрофоны в войсе!")
         return
 
@@ -513,7 +609,7 @@ async def join_voice_channel(channel: discord.VoiceChannel, text_channel: discor
             vc = await channel.connect(self_deaf=False)
     except Exception as e:
         await text_channel.send(f"Не смогла залететь в войс: `{e}`")
-        return
+        return None
 
     session = {
         "vc": vc,
@@ -530,7 +626,10 @@ async def join_voice_channel(channel: discord.VoiceChannel, text_channel: discor
         vc.listen(YumiAudioSink(session))
 
     bot.loop.create_task(voice_session_loop(guild_id))
-    await speak_in_vc(vc, "Йоу, я залетела. Чё обсуждаем?", session["lock"])
+    await asyncio.sleep(1.5)
+    if not silent_entry:
+        await speak_in_vc(vc, "Йоу, я залетела. Если чё — зови по имени.", session["lock"])
+    return session
 
 
 def _find_main_channel():
@@ -613,6 +712,17 @@ async def on_ready():
     bot.loop.create_task(evening_quiet_watcher())
 
 
+def _get_author_voice_channel(message: discord.Message):
+    if not isinstance(message.channel, discord.DMChannel):
+        if getattr(message.author, "voice", None) and message.author.voice.channel:
+            return message.author.voice.channel
+    for g in bot.guilds:
+        member = g.get_member(message.author.id)
+        if member and member.voice and member.voice.channel:
+            return member.voice.channel
+    return None
+
+
 @bot.event
 async def on_message(message: discord.Message):
     global last_server_msg_time, last_spontaneous_reply_time
@@ -625,16 +735,35 @@ async def on_message(message: discord.Message):
     content_lower = (message.content or "").lower()
 
     if is_dm or is_mentioned or "юми" in content_lower:
-        if any(w in content_lower for w in ("зайди в войс", "заходи в войс", "залетай в войс", "иди в войс", "в войс")):
-            target_vc = None
-            if not is_dm and getattr(message.author, "voice", None) and message.author.voice.channel:
-                target_vc = message.author.voice.channel
+        if "навали джаз" in content_lower or "навалить джаз" in content_lower:
+            target_vc = _get_author_voice_channel(message)
+            if not target_vc:
+                await message.reply("Так ты в войс сначала зайди, кому я джаз наваливать буду?", mention_author=False)
+                return
+
+            gid = target_vc.guild.id
+            existing_session = voice_sessions.get(gid)
+            already_here = (
+                existing_session
+                and existing_session.get("vc")
+                and existing_session["vc"].is_connected()
+                and existing_session["vc"].channel.id == target_vc.id
+            )
+
+            await message.reply("Ща навалю 💨", mention_author=False)
+            if already_here:
+                await play_jazz_in_vc(existing_session["vc"], existing_session["lock"])
             else:
-                for g in bot.guilds:
-                    member = g.get_member(message.author.id)
-                    if member and member.voice and member.voice.channel:
-                        target_vc = member.voice.channel
-                        break
+                sess = await join_voice_channel(target_vc, message.channel, silent_entry=True)
+                if sess:
+                    await play_jazz_in_vc(sess["vc"], sess["lock"])
+                    await asyncio.sleep(0.8)
+                    await sess["vc"].disconnect(force=True)
+                    voice_sessions.pop(gid, None)
+            return
+
+        if any(w in content_lower for w in ("зайди в войс", "заходи в войс", "залетай в войс", "иди в войс", "в войс")):
+            target_vc = _get_author_voice_channel(message)
             if target_vc:
                 await message.reply("Ща залечу!", mention_author=False)
                 await join_voice_channel(target_vc, message.channel)
