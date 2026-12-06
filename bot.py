@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import discord
+import discord.gateway as _dgw
 import nacl.secret
 from gtts import gTTS
 
@@ -37,6 +38,27 @@ try:
     import davey
 except Exception:
     davey = None
+
+# Логируем DAVE/MLS пакеты голосового шлюза для диагностики
+_orig_recv_msg = _dgw.DiscordVoiceWebSocket.received_message
+_orig_recv_bin = _dgw.DiscordVoiceWebSocket.received_binary_message
+
+
+async def _debug_recv_msg(self, msg):
+    op = msg.get("op")
+    if op in (21, 22, 23, 24) or op == getattr(self, "SESSION_DESCRIPTION", -1):
+        print(f"[Voice WS JSON] op={op} d={msg.get('d')}")
+    return await _orig_recv_msg(self, msg)
+
+
+async def _debug_recv_bin(self, msg: bytes):
+    op = msg[2] if len(msg) > 2 else -1
+    print(f"[Voice WS BIN] len={len(msg)} op={op}")
+    return await _orig_recv_bin(self, msg)
+
+
+_dgw.DiscordVoiceWebSocket.received_message = _debug_recv_msg
+_dgw.DiscordVoiceWebSocket.received_binary_message = _debug_recv_bin
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
@@ -61,7 +83,7 @@ SYSTEM_PROMPT = (
     "Зеркаль тон собеседника: если с тобой нормально — болтай легко, с юмором и подколами; "
     "если на тебя быкуют, грубят или стебутся — отвечай тем же, дерзко, с сарказмом или крепким словцом, не терпи. "
     "Пиши коротко и грамотно на русском, как в обычном чате: 1–2 предложения, без списков, "
-    "без дежурных фраз типа «чем займёмся?» и без спама смайликами (мамум один и то редко). "
+    "без дежурных фраз типа «чем займёмся?» и без спама смайликами (максимум один и то редко). "
     "Никогда не признавайся, что ты нейросеть, языковая модель или бот. "
     "Участники сервера (учитывай их пол при обращении): "
     "Malina (создатель сервера), Блудовский колпак, ARTIK, Ashy?, neKeq, Che Sosun — это парни, обращайся к ним строго в мужском роде; "
