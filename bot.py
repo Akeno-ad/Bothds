@@ -60,6 +60,18 @@ async def _debug_recv_msg(self, msg):
         if uid is not None and ssrc is not None:
             GLOBAL_SSRC_TO_USER[int(ssrc)] = int(uid)
 
+    elif op == 21 and isinstance(d, dict) and ds is not None and davey is not None:
+        tid = d.get("transition_id")
+        proto = d.get("protocol_version", getattr(state, "dave_protocol_version", 1))
+        if tid is not None:
+            try:
+                ds.prepare_transition(int(tid), proto)
+                if int(tid) != 0 and hasattr(state, "dave_pending_transitions"):
+                    state.dave_pending_transitions[int(tid)] = proto
+                    await self.send_transition_ready(int(tid))
+            except Exception as e:
+                print(f"[DAVE op21 prep err] tid={tid} err={e}")
+
     elif op == 22 and isinstance(d, dict) and ds is not None and davey is not None:
         tid = d.get("transition_id")
         if tid is not None:
@@ -470,7 +482,7 @@ def _parse_voice_switch_command(text: str):
     return None
 
 
-async def _wait_until_can_encrypt(vc: discord.VoiceClient, max_wait: float = 2.0) -> bool:
+async def _wait_until_can_encrypt(vc: discord.VoiceClient, max_wait: float = 3.5) -> bool:
     conn = getattr(vc, "_connection", None) if vc else None
     if conn is None:
         return False
@@ -492,9 +504,8 @@ async def speak_in_vc(vc: discord.VoiceClient, text: str, voice_lock: asyncio.Lo
     async with voice_lock:
         if not vc.is_connected():
             return
-        if not await _wait_until_can_encrypt(vc, max_wait=2.0):
-            print("[TTS skip] DAVE can_encrypt is still False (NotReady)")
-            return
+        if not await _wait_until_can_encrypt(vc, max_wait=3.5):
+            print("[TTS force-play] DAVE can_encrypt still False, trying play anyway")
 
         tmp_mp3 = os.path.join(tempfile.gettempdir(), f"yumi_{uuid.uuid4().hex}.mp3")
         try:
@@ -576,9 +587,8 @@ async def play_jazz_in_vc(vc: discord.VoiceClient, voice_lock: asyncio.Lock, ses
     async with voice_lock:
         if not vc.is_connected():
             return
-        if not await _wait_until_can_encrypt(vc, max_wait=2.0):
-            print("[Jazz skip] DAVE can_encrypt is still False (NotReady)")
-            return
+        if not await _wait_until_can_encrypt(vc, max_wait=3.5):
+            print("[Jazz force-play] DAVE can_encrypt still False, trying play anyway")
 
         tmp_wav = os.path.join(tempfile.gettempdir(), f"yumi_jazz_{uuid.uuid4().hex}.wav")
         try:
@@ -951,7 +961,7 @@ async def join_voice_channel(channel: discord.VoiceChannel, text_channel: discor
             reader.register(cb)
 
     bot.loop.create_task(voice_session_loop(guild_id))
-    await asyncio.sleep(0.35)
+    await asyncio.sleep(0.4)
     if not silent_entry:
         await speak_in_vc(vc, "Йоу, я залетела. Если чё — зови по имени.", session["lock"], session)
     return session
