@@ -312,7 +312,8 @@ def transcribe_pcm_groq(pcm_bytes: bytes) -> str:
         return ""
     shorts = struct.unpack(f"<{sample_count}h", pcm_bytes[: sample_count * 2])
     rms = (sum(s * s for s in shorts[::8]) / max(1, len(shorts[::8]))) ** 0.5
-    if rms < 650:
+    print(f"[Audio RMS] {rms:.1f} bytes={len(pcm_bytes)}")
+    if rms < 150:
         return ""
 
     wav_buf = io.BytesIO()
@@ -628,6 +629,9 @@ def _make_socket_callback(session: dict):
                     dec_dave = dave_sess.decrypt(int(user_id), davey.MediaType.audio, bytes(opus_payload))
                     if dec_dave:
                         opus_payload = dec_dave
+                        if not session.get("_logged_dave_ok"):
+                            session["_logged_dave_ok"] = True
+                            print(f"[DAVE decrypt OK] uid={user_id} len={len(opus_payload)}")
                 except Exception as e:
                     if not session.get("_logged_dave_err"):
                         session["_logged_dave_err"] = True
