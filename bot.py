@@ -39,7 +39,7 @@ try:
 except Exception:
     davey = None
 
-# Логируем DAVE/MLS пакеты голосового шлюза для диагностики
+# Логируем DAVE/MLS пакеты голосового шлюза и ошибки commit/welcome
 _orig_recv_msg = _dgw.DiscordVoiceWebSocket.received_message
 _orig_recv_bin = _dgw.DiscordVoiceWebSocket.received_binary_message
 
@@ -53,7 +53,57 @@ async def _debug_recv_msg(self, msg):
 
 async def _debug_recv_bin(self, msg: bytes):
     op = msg[2] if len(msg) > 2 else -1
-    print(f"[Voice WS BIN] len={len(msg)} op={op}")
+    state = getattr(self, "_connection", None)
+    ds = getattr(state, "dave_session", None)
+    print(f"[Voice WS BIN] len={len(msg)} op={op} ds={ds is not None}")
+
+    if ds is not None and davey is not None:
+        if op == self.MLS_PROPOSALS and len(msg) > 4:
+            try:
+                optype = msg[3]
+                res = ds.process_proposals(
+                    davey.ProposalsOperationType.append if optype == 0 else davey.ProposalsOperationType.revoke,
+                    msg[4:],
+                )
+                print(f"[DAVE proposals OK] res_type={type(res).__name__}")
+                if isinstance(res, davey.CommitWelcome):
+                    await self.send_binary(
+                        _dgw.DiscordVoiceWebSocket.MLS_COMMIT_WELCOME,
+                        res.commit + res.welcome if res.welcome else res.commit,
+                    )
+                return
+            except Exception as e:
+                print(f"[DAVE proposals ERR] optype={msg[3]} err={e}")
+                return
+
+        elif op == self.MLS_ANNOUNCE_COMMIT_TRANSITION and len(msg) > 5:
+            tid = struct.unpack_from(">H", msg, 3)[0]
+            try:
+                ds.process_commit(msg[5:])
+                print(f"[DAVE process_commit OK] tid={tid} ready={ds.ready}")
+                if tid != 0:
+                    state.dave_pending_transitions[tid] = state.dave_protocol_version
+                    await self.send_transition_ready(tid)
+                return
+            except Exception as e:
+                print(f"[DAVE process_commit ERR] tid={tid} len={len(msg[5:])} err={e}")
+                await state._recover_from_invalid_commit(tid)
+                return
+
+        elif op == self.MLS_WELCOME and len(msg) > 5:
+            tid = struct.unpack_from(">H", msg, 3)[0]
+            try:
+                ds.process_welcome(msg[5:])
+                print(f"[DAVE process_welcome OK] tid={tid} ready={ds.ready}")
+                if tid != 0:
+                    state.dave_pending_transitions[tid] = state.dave_protocol_version
+                    await self.send_transition_ready(tid)
+                return
+            except Exception as e:
+                print(f"[DAVE process_welcome ERR] tid={tid} len={len(msg[5:])} err={e}")
+                await state._recover_from_invalid_commit(tid)
+                return
+
     return await _orig_recv_bin(self, msg)
 
 
@@ -247,7 +297,7 @@ def transcribe_pcm_groq(pcm_bytes: bytes) -> str:
         return ""
     shorts = struct.unpack(f"<{sample_count}h", pcm_bytes[: sample_count * 2])
     rms = (sum(s * s for s in shorts[::8]) / max(1, len(shorts[::8]))) ** 0.5
-    if rms < 180:
+    if rms < 650:
         return ""
 
     wav_buf = io.BytesIO()
@@ -289,7 +339,7 @@ def transcribe_pcm_groq(pcm_bytes: bytes) -> str:
         with urllib.request.urlopen(req, timeout=15) as resp:
             res = json.loads(resp.read().decode("utf-8"))
         text = (res.get("text") or "").strip()
-        junk = ("субтитры", "продолжение следует", "редактор субтитров", "спасибо за просмотр")
+        junk = ("субтитры", "продолжение следует", "редактор субтитров", "спасибо за просмотр", "подпишись")
         if any(j in text.lower() for j in junk):
             return ""
         return text
