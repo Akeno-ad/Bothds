@@ -294,6 +294,7 @@ def transcribe_pcm_groq(pcm_bytes: bytes) -> str:
         headers={
             "Authorization": f"Bearer {GROQ_API_KEY}",
             "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         },
     )
 
@@ -305,6 +306,10 @@ def transcribe_pcm_groq(pcm_bytes: bytes) -> str:
         if any(j in text.lower() for j in junk):
             return ""
         return text
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="ignore")
+        print(f"[Whisper HTTP {e.code}] {err_body[:150]}")
+        return ""
     except Exception as e:
         print(f"[Whisper error] {e}")
         return ""
@@ -645,7 +650,7 @@ async def join_voice_channel(channel: discord.VoiceChannel, text_channel: discor
         vc.listen(YumiAudioSink(session))
 
     bot.loop.create_task(voice_session_loop(guild_id))
-    await asyncio.sleep(1.5)
+    await asyncio.sleep(3.5)
     if not silent_entry:
         await speak_in_vc(vc, "Йоу, я залетела. Если чё — зови по имени.", session["lock"])
     return session
@@ -874,9 +879,6 @@ async def on_message(message: discord.Message):
         await message.reply(reply[i : i + 1950], mention_author=False)
 
 
-if __name__ == "__main__":
-    threading.Thread(target=start_web_server, daemon=True).start()
-    bot.run(DISCORD_TOKEN)
 if __name__ == "__main__":
     threading.Thread(target=start_web_server, daemon=True).start()
     bot.run(DISCORD_TOKEN)
