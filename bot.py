@@ -203,30 +203,22 @@ def ask_llm(channel_id: int, user_name: str, text: str, image_urls: list = None,
     reply_text = ""
     last_err = None
 
-    # Основной провайдер — OpenRouter
+    # Основной провайдер — OpenRouter (свободный выбор модели через auto)
     if OPENROUTER_API_KEY:
         or_headers = {
             "HTTP-Referer": "https://akeno.alwaysdata.net",
             "X-Title": "Yumi Discord Bot",
         }
-        models_to_try = (
-            ["google/gemma-3-27b-it:free", "openrouter/free"]
-            if image_urls
-            else ["google/gemma-3-27b-it:free", "meta-llama/llama-3.3-70b-instruct:free", "openrouter/free"]
-        )
-        for m in models_to_try:
-            try:
-                reply_text = _call_chat_api(
-                    "https://openrouter.ai/api/v1/chat/completions",
-                    OPENROUTER_API_KEY,
-                    m,
-                    messages,
-                    or_headers,
-                )
-                if reply_text:
-                    break
-            except Exception as e:
-                last_err = e
+        try:
+            reply_text = _call_chat_api(
+                "https://openrouter.ai/api/v1/chat/completions",
+                OPENROUTER_API_KEY,
+                "openrouter/auto",
+                messages,
+                or_headers,
+            )
+        except Exception as e:
+            last_err = e
 
     # Резервный вариант через Groq, если OpenRouter не ответил
     if not reply_text and GROQ_API_KEY and not image_urls:
