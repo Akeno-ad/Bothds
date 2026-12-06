@@ -152,7 +152,6 @@ DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 FISH_API_KEY = os.getenv("FISH_API_KEY", "sk-fish-hIsJ2qj5ENw1qyDTFIIrQgAd0mAy8ckxn7q5CZWJiZI")
-FISH_VOICE_ID = os.getenv("FISH_VOICE_ID", "6dc11f3f67a543f6ad4537a4a347e224")
 MY_USER_ID = os.getenv("MY_USER_ID")
 MAIN_CHANNEL_ID = os.getenv("MAIN_CHANNEL_ID")
 PORT = int(os.getenv("PORT", 8100))
@@ -167,8 +166,24 @@ if not os.path.exists(FFMPEG_BIN):
 
 VOICE_TRIGGER_WORDS = ("юми", "юмы", "юме", "юму", "юля", "юни", "юмей", "yumi")
 
-# Текущий голосовой движок: "gtts" (стандартный) или "fish" (Fish Audio)
+# Каталог голосов Fish Audio: ключ -> (красивое имя, voice_id, алиасы для команд)
+FISH_VOICES = {
+    "volodya": ("Володя", "5f9e15229e1c4f01a0133ab9f2b69566", ("волод", "вов")),
+    "borat": ("Борат", "27ca90121c484d439304051bbd535083", ("борат",)),
+    "valera": ("Валера", "5001726f0fc74535b67236c706d111a9", ("валер",)),
+    "krosh": ("Крош", "3866bdb5e1e24cdb94599b70a7f07a35", ("крош",)),
+    "moriarty": ("Мориарти", "0e16ac9230bd4dd5b2eba5394a9379b9", ("мориарт",)),
+    "mrbeast": ("МистерБист", "1f253fca4251491ca152791f310902cd", ("мистербист", "мистер бист", "мрбист", "бист")),
+    "tyler": ("Тайлер", "b10ca6ef93284708a013deceb377ab7a", ("тайлер",)),
+    "maomao": ("Мао Мао", "c882b09c176344f0bf8975dbb0bc9bef", ("мао мао", "маомао", "мао")),
+    "twilight": ("Искорка", "ad032d55994e43a19f08d22a0178d362", ("искорк", "искр")),
+    "necoarc": ("Неко Арк", "5f84f2519fe44283b7fa5a4d5316686f", ("неко арк", "некоарк", "неко")),
+    "mita": ("Мита", os.getenv("FISH_VOICE_ID", "6dc11f3f67a543f6ad4537a4a347e224"), ("мит", "фиш", "fish", "рыб")),
+}
+
+# Текущий голосовой движок и активный голос Fish Audio
 CURRENT_VOICE_MODE = "gtts"
+CURRENT_FISH_VOICE_KEY = "mita"
 
 SYSTEM_PROMPT = (
     "Ты — Юми, обычная девчонка в Discord, не ИИ и не бот-помощник. "
@@ -227,12 +242,20 @@ def save_memory(fact: str):
                 json.dump(items, f, ensure_ascii=False, indent=2)
 
 
-def _call_chat_api(url: str, api_key: str, model: str, messages: list, extra_headers: dict = None) -> str:
+def _call_chat_api(
+    url: str,
+    api_key: str,
+    model: str,
+    messages: list,
+    extra_headers: dict = None,
+    max_tokens: int = 350,
+) -> str:
     payload = json.dumps({
         "model": model,
         "messages": messages,
         "temperature": 0.9,
         "frequency_penalty": 0.4,
+        "max_tokens": max_tokens,
     }).encode("utf-8")
 
     headers = {
@@ -308,8 +331,9 @@ def ask_llm(
             reply_text = _call_chat_api(
                 "https://api.groq.com/openai/v1/chat/completions",
                 GROQ_API_KEY,
-                "llama-3.3-70b-versatile",
+                "llama-3.1-8b-instant",
                 messages,
+                max_tokens=95,
             )
         except Exception as e:
             last_err = e
@@ -352,7 +376,7 @@ def ask_llm(
 
 def transcribe_pcm_groq(pcm_bytes: bytes) -> str:
     global whisper_cooldown_until
-    if not GROQ_API_KEY or len(pcm_bytes) < 38400 or time.time() < whisper_cooldown_until:
+    if not GROQ_API_KEY or len(pcm_bytes) < 32000 or time.time() < whisper_cooldown_until:
         return ""
 
     sample_count = len(pcm_bytes) // 2
@@ -399,7 +423,7 @@ def transcribe_pcm_groq(pcm_bytes: bytes) -> str:
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=12) as resp:
             res = json.loads(resp.read().decode("utf-8"))
         text = (res.get("text") or "").strip()
         junk = ("субтитры", "продолжение следует", "редактор субтитров", "спасибо за просмотр", "подпишись")
@@ -424,14 +448,22 @@ def _clean_text_for_tts(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def _get_active_fish_voice_id() -> str:
+    entry = FISH_VOICES.get(CURRENT_FISH_VOICE_KEY)
+    if entry and entry[1]:
+        return entry[1]
+    return FISH_VOICES["mita"][1]
+
+
 def _generate_fish_tts(text: str, path: str):
+    voice_id = _get_active_fish_voice_id()
     payload = json.dumps({
         "text": text,
-        "reference_id": FISH_VOICE_ID,
+        "reference_id": voice_id,
         "format": "mp3",
         "mp3_bitrate": 128,
         "normalize": True,
-        "latency": "balanced",
+        "latency": "normal",
     }).encode("utf-8")
 
     req = urllib.request.Request(
@@ -443,7 +475,7 @@ def _generate_fish_tts(text: str, path: str):
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         },
     )
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with urllib.request.urlopen(req, timeout=15) as resp:
         audio_bytes = resp.read()
     if len(audio_bytes) < 200:
         raise RuntimeError("Fish Audio вернул пустой аудиофайл")
@@ -452,7 +484,7 @@ def _generate_fish_tts(text: str, path: str):
 
 
 def _generate_tts_file(text: str, path: str):
-    if CURRENT_VOICE_MODE == "fish" and FISH_API_KEY and FISH_VOICE_ID:
+    if CURRENT_VOICE_MODE == "fish" and FISH_API_KEY and _get_active_fish_voice_id():
         try:
             _generate_fish_tts(text, path)
             return
@@ -464,25 +496,34 @@ def _generate_tts_file(text: str, path: str):
 
 
 def _parse_voice_switch_command(text: str):
-    """Проверяет, просит ли пользователь переключить голос. Возвращает ('fish'|'gtts'|'status', ответ) или None."""
-    low = text.lower()
-    if not any(k in low for k in ("голос", "озвуч", "тембр")):
-        return None
+    """
+    Проверяет команды смены/проверки голоса.
+    Возвращает (new_mode, new_fish_key_or_None, reply_text) или None.
+    """
+    low = re.sub(r"\s+", " ", text.lower()).strip()
 
-    if any(w in low for w in ("фиш", "fish", "мит", "нейро", "красивый", "новый", "другой", "рыб")):
-        return ("fish", "Окей, врубила голос из Fish Audio. Ну как тебе теперь?")
+    if any(w in low for w in ("обычный голос", "обычн", "стандарт", "гугл", "gtts", "верни обычный", "верни голос", "назад", "обратно", "старый", "дефолт")):
+        if "голос" in low or any(w in low for w in ("верни", "назад", "обратно", "старый", "дефолт", "обычн", "стандарт", "гугл", "gtts")):
+            return ("gtts", None, "Вернула свой обычный стандартный голос.")
 
-    if any(w in low for w in ("обычн", "стандарт", "гугл", "gtts", "верни", "назад", "обратно", "старый", "дефолт")):
-        return ("gtts", "Вернула свой обычный стандартный голос.")
+    for key, (label, _, aliases) in FISH_VOICES.items():
+        if any(re.search(rf"(?<!\w){re.escape(al)}", low) for al in aliases):
+            if "голос" in low or "вруби" in low or "включи" in low or "смени" in low or "поставь" in low or "юзни" in low or len(low.split()) <= 4:
+                return ("fish", key, f"Окей, врубила голос: {label}. Ну как тебе?")
 
-    if any(w in low for w in ("какой", "список", "какие", "проверь")):
-        label = "Fish Audio (Мита)" if CURRENT_VOICE_MODE == "fish" else "стандартный (gTTS)"
-        return ("status", f"Сейчас стоит {label}. Можешь сказать «смени голос на фиш» или «верни обычный голос».")
+    if any(k in low for k in ("голос", "озвуч", "тембр")) and any(w in low for w in ("какой", "список", "какие", "проверь")):
+        names_list = ", ".join(v[0] for v in FISH_VOICES.values())
+        cur_label = (
+            f"Fish Audio — {FISH_VOICES.get(CURRENT_FISH_VOICE_KEY, ('Мита',))[0]}"
+            if CURRENT_VOICE_MODE == "fish"
+            else "обычный стандартный (gTTS)"
+        )
+        return ("status", None, f"Сейчас стоит {cur_label}. Доступные голоса: {names_list}, либо обычный голос.")
 
     return None
 
 
-async def _wait_until_can_encrypt(vc: discord.VoiceClient, max_wait: float = 3.5) -> bool:
+async def _wait_until_can_encrypt(vc: discord.VoiceClient, max_wait: float = 2.5) -> bool:
     conn = getattr(vc, "_connection", None) if vc else None
     if conn is None:
         return False
@@ -491,7 +532,7 @@ async def _wait_until_can_encrypt(vc: discord.VoiceClient, max_wait: float = 3.5
         ds = getattr(conn, "dave_session", None)
         if ds is None or getattr(ds, "can_encrypt", False):
             return True
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.08)
     ds = getattr(conn, "dave_session", None)
     return ds is None or getattr(ds, "can_encrypt", False)
 
@@ -504,7 +545,7 @@ async def speak_in_vc(vc: discord.VoiceClient, text: str, voice_lock: asyncio.Lo
     async with voice_lock:
         if not vc.is_connected():
             return
-        if not await _wait_until_can_encrypt(vc, max_wait=3.5):
+        if not await _wait_until_can_encrypt(vc, max_wait=2.5):
             print("[TTS force-play] DAVE can_encrypt still False, trying play anyway")
 
         tmp_mp3 = os.path.join(tempfile.gettempdir(), f"yumi_{uuid.uuid4().hex}.mp3")
@@ -587,7 +628,7 @@ async def play_jazz_in_vc(vc: discord.VoiceClient, voice_lock: asyncio.Lock, ses
     async with voice_lock:
         if not vc.is_connected():
             return
-        if not await _wait_until_can_encrypt(vc, max_wait=3.5):
+        if not await _wait_until_can_encrypt(vc, max_wait=2.5):
             print("[Jazz force-play] DAVE can_encrypt still False, trying play anyway")
 
         tmp_wav = os.path.join(tempfile.gettempdir(), f"yumi_jazz_{uuid.uuid4().hex}.wav")
@@ -782,10 +823,10 @@ def _has_voice_trigger(text: str) -> bool:
 
 
 async def voice_session_loop(guild_id: int):
-    global CURRENT_VOICE_MODE
+    global CURRENT_VOICE_MODE, CURRENT_FISH_VOICE_KEY
     await bot.wait_until_ready()
     while not bot.is_closed():
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(0.15)
         session = voice_sessions.get(guild_id)
         if not session:
             break
@@ -809,8 +850,8 @@ async def voice_session_loop(guild_id: int):
             continue
 
         now = time.time()
-        pause_needed = 1.05 if len(humans) >= 3 else 0.65
-        min_buf = 57600 if len(humans) >= 3 else 38400
+        pause_needed = 0.75 if len(humans) >= 3 else 0.45
+        min_buf = 48000 if len(humans) >= 3 else 32000
         ready_uids = []
         for uid, ts in list(session["last_spoke"].items()):
             buf = session["buffers"].get(uid)
@@ -828,12 +869,18 @@ async def voice_session_loop(guild_id: int):
             voice_switch_reply = None
             in_active_window = (now - session.get("last_bot_spoke", 0.0)) <= 18.0
 
+            batch = []
             for uid in ready_uids:
                 raw_pcm = bytes(session["buffers"].pop(uid, b""))
                 session["last_spoke"].pop(uid, None)
                 user_name = session["names"].get(uid, "Участник")
+                batch.append((user_name, raw_pcm))
 
-                heard_text = await bot.loop.run_in_executor(None, transcribe_pcm_groq, raw_pcm)
+            results = await asyncio.gather(
+                *(bot.loop.run_in_executor(None, transcribe_pcm_groq, pcm) for _, pcm in batch)
+            )
+
+            for (user_name, _), heard_text in zip(batch, results):
                 if heard_text and len(heard_text.strip()) >= 2:
                     clean_heard = heard_text.strip()
                     print(f"[Voice heard] {user_name}: {clean_heard}")
@@ -848,9 +895,11 @@ async def voice_session_loop(guild_id: int):
                     elif called:
                         sw = _parse_voice_switch_command(clean_heard)
                         if sw is not None:
-                            new_mode, sw_text = sw
+                            new_mode, new_key, sw_text = sw
                             if new_mode in ("fish", "gtts"):
                                 CURRENT_VOICE_MODE = new_mode
+                            if new_key:
+                                CURRENT_FISH_VOICE_KEY = new_key
                             voice_switch_reply = sw_text
                         else:
                             triggered_utterances.append((user_name, clean_heard))
@@ -865,7 +914,7 @@ async def voice_session_loop(guild_id: int):
                 continue
 
             if voice_switch_reply:
-                print(f"[Voice mode] {CURRENT_VOICE_MODE} -> {voice_switch_reply}")
+                print(f"[Voice mode] {CURRENT_VOICE_MODE}:{CURRENT_FISH_VOICE_KEY} -> {voice_switch_reply}")
                 await speak_in_vc(vc, voice_switch_reply, session["lock"], session)
                 continue
 
@@ -951,7 +1000,7 @@ async def join_voice_channel(channel: discord.VoiceChannel, text_channel: discor
         ds = getattr(conn, "dave_session", None)
         if ds and getattr(ds, "ready", False) and getattr(ds, "can_encrypt", False):
             break
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.1)
 
     if not silent_entry:
         reader = getattr(conn, "_socket_reader", None) if conn else None
@@ -961,7 +1010,7 @@ async def join_voice_channel(channel: discord.VoiceChannel, text_channel: discor
             reader.register(cb)
 
     bot.loop.create_task(voice_session_loop(guild_id))
-    await asyncio.sleep(0.4)
+    await asyncio.sleep(0.25)
     if not silent_entry:
         await speak_in_vc(vc, "Йоу, я залетела. Если чё — зови по имени.", session["lock"], session)
     return session
@@ -1063,7 +1112,7 @@ def _get_author_voice_channel(message: discord.Message):
 
 @bot.event
 async def on_message(message: discord.Message):
-    global last_server_msg_time, last_spontaneous_reply_time, CURRENT_VOICE_MODE
+    global last_server_msg_time, last_spontaneous_reply_time, CURRENT_VOICE_MODE, CURRENT_FISH_VOICE_KEY
 
     if message.author.bot:
         return
@@ -1075,9 +1124,11 @@ async def on_message(message: discord.Message):
     if is_dm or is_mentioned or "юми" in content_lower:
         sw_cmd = _parse_voice_switch_command(content_lower)
         if sw_cmd is not None:
-            new_mode, sw_text = sw_cmd
+            new_mode, new_key, sw_text = sw_cmd
             if new_mode in ("fish", "gtts"):
                 CURRENT_VOICE_MODE = new_mode
+            if new_key:
+                CURRENT_FISH_VOICE_KEY = new_key
             await message.reply(sw_text, mention_author=False)
             for sess in list(voice_sessions.values()):
                 vc_active = sess.get("vc")
