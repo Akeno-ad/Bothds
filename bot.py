@@ -151,7 +151,6 @@ def _call_chat_api(url: str, api_key: str, model: str, messages: list, extra_hea
         "messages": messages,
         "temperature": 0.9,
         "frequency_penalty": 0.4,
-        "max_tokens": 600,
     }).encode("utf-8")
 
     headers = {
@@ -171,9 +170,14 @@ def _call_chat_api(url: str, api_key: str, model: str, messages: list, extra_hea
         host = url.split("/")[2]
         raise RuntimeError(f"HTTP {e.code} [{host}]: {err_body[:150]}")
 
-    msg = data["choices"][0]["message"]
+    choices = data.get("choices") or []
+    if not choices:
+        return ""
+    msg = choices[0].get("message") or {}
     raw_content = (msg.get("content") or "").strip()
-    return re.sub(r"<think>.*?</think>", "", raw_content, flags=re.DOTALL).strip()
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_content, flags=re.DOTALL).strip()
+    cleaned = re.sub(r"<think>.*", "", cleaned, flags=re.DOTALL).strip()
+    return cleaned
 
 
 def ask_llm(channel_id: int, user_name: str, text: str, image_urls: list = None, extra_instruction: str = "") -> str:
@@ -210,22 +214,25 @@ def ask_llm(channel_id: int, user_name: str, text: str, image_urls: list = None,
     reply_text = ""
     last_err = None
 
-    # Строго OpenRouter (без резервного Groq)
+    # Строго OpenRouter (2 попытки на случай пустого ответа от бесплатной модели)
     if OPENROUTER_API_KEY:
         or_headers = {
             "HTTP-Referer": "https://akeno.alwaysdata.net",
             "X-Title": "Yumi Discord Bot",
         }
-        try:
-            reply_text = _call_chat_api(
-                "https://openrouter.ai/api/v1/chat/completions",
-                OPENROUTER_API_KEY,
-                "openrouter/free",
-                messages,
-                or_headers,
-            )
-        except Exception as e:
-            last_err = e
+        for _ in range(2):
+            try:
+                reply_text = _call_chat_api(
+                    "https://openrouter.ai/api/v1/chat/completions",
+                    OPENROUTER_API_KEY,
+                    "openrouter/free",
+                    messages,
+                    or_headers,
+                )
+                if reply_text:
+                    break
+            except Exception as e:
+                last_err = e
     else:
         last_err = "не задан OPENROUTER_API_KEY"
 
@@ -867,6 +874,9 @@ async def on_message(message: discord.Message):
         await message.reply(reply[i : i + 1950], mention_author=False)
 
 
+if __name__ == "__main__":
+    threading.Thread(target=start_web_server, daemon=True).start()
+    bot.run(DISCORD_TOKEN)
 if __name__ == "__main__":
     threading.Thread(target=start_web_server, daemon=True).start()
     bot.run(DISCORD_TOKEN)
