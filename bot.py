@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import discord
+import nacl.secret
 from gtts import gTTS
 
 print = functools.partial(print, flush=True)
@@ -37,15 +38,6 @@ try:
 except Exception:
     davey = None
 
-try:
-    from discord.ext import voice_recv
-    from discord.ext.voice_recv import opus as vr_opus
-    HAS_VOICE_RECV = True
-except Exception:
-    voice_recv = None
-    vr_opus = None
-    HAS_VOICE_RECV = False
-
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
@@ -62,66 +54,6 @@ if not os.path.exists(FFMPEG_BIN):
     FFMPEG_BIN = "ffmpeg"
 
 VOICE_TRIGGER_WORDS = ("юми", "юмы", "юме", "юму", "юля", "юни", "yumi")
-
-# Патч для DAVE-шифрования в discord-ext-voice-recv
-if HAS_VOICE_RECV and vr_opus is not None:
-    _orig_decode_packet = vr_opus.PacketDecoder._decode_packet
-
-    def _find_user_id_for_ssrc(vc, ssrc: int):
-        if vc is None:
-            return None
-        conn = getattr(vc, "_connection", None)
-        if conn and hasattr(conn, "_get_user_id_from_ssrc"):
-            uid = conn._get_user_id_from_ssrc(ssrc)
-            if uid is not None:
-                return uid
-        candidates = [
-            vc,
-            conn,
-            getattr(vc, "ws", None),
-            getattr(conn, "ws", None),
-            getattr(vc, "_reader", None),
-        ]
-        for obj in candidates:
-            if obj is None:
-                continue
-            for attr in ("_ssrc_to_id", "ssrc_map", "_ssrc_map", "user_ssrc_map"):
-                mapping = getattr(obj, attr, None)
-                if isinstance(mapping, dict):
-                    if ssrc in mapping:
-                        return mapping[ssrc]
-                    for k, v in mapping.items():
-                        if v == ssrc:
-                            return k
-        # Если в канале только 1 человек кроме бота — подставляем его ID для расшифровки DAVE
-        ch = getattr(vc, "channel", None)
-        if ch is not None:
-            humans = [m.id for m in ch.members if not m.bot]
-            if len(humans) == 1:
-                return humans[0]
-        return None
-
-    def _dave_decode_packet(self, packet):
-        raw = getattr(packet, "decrypted_data", None)
-        ssrc = getattr(self, "ssrc", None) or getattr(packet, "ssrc", None)
-        if raw and ssrc is not None and davey is not None:
-            try:
-                vc = getattr(self, "_vc_ref", None)
-                conn = getattr(vc, "_connection", None) if vc else None
-                dave_sess = getattr(conn, "dave_session", None) if conn else None
-                user_id = _find_user_id_for_ssrc(vc, ssrc)
-                if dave_sess is not None and user_id is not None:
-                    decrypted = dave_sess.decrypt(int(user_id), davey.MediaType.audio, bytes(raw))
-                    if decrypted:
-                        packet.decrypted_data = decrypted
-            except Exception:
-                pass
-        try:
-            return _orig_decode_packet(self, packet)
-        except Exception:
-            return packet, b"\x00" * 3840
-
-    vr_opus.PacketDecoder._decode_packet = _dave_decode_packet
 
 SYSTEM_PROMPT = (
     "Ты — Юми, обычная девчонка в Discord, не ИИ и не бот-помощник. "
@@ -293,7 +225,7 @@ def transcribe_pcm_groq(pcm_bytes: bytes) -> str:
         return ""
     shorts = struct.unpack(f"<{sample_count}h", pcm_bytes[: sample_count * 2])
     rms = (sum(s * s for s in shorts[::8]) / max(1, len(shorts[::8]))) ** 0.5
-    if rms < 200:
+    if rms < 180:
         return ""
 
     wav_buf = io.BytesIO()
@@ -386,10 +318,7 @@ async def speak_in_vc(vc: discord.VoiceClient, text: str, voice_lock: asyncio.Lo
             if vc.is_playing():
                 vc.stop()
 
-            source = discord.FFmpegPCMAudio(
-                tmp_mp3,
-                executable=FFMPEG_BIN,
-            )
+            source = discord.FFmpegPCMAudio(tmp_mp3, executable=FFMPEG_BIN)
             vc.play(source, after=_after)
             await asyncio.wait_for(done_event.wait(), timeout=35)
         except Exception as e:
@@ -508,37 +437,145 @@ bot = discord.Client(intents=intents)
 voice_sessions = {}
 
 
-if HAS_VOICE_RECV:
-    class YumiAudioSink(voice_recv.AudioSink):
-        def __init__(self, session: dict):
-            super().__init__()
-            self.session = session
+def _decrypt_rtp_payload(conn, raw_packet: bytes):
+    """Снимает транспортное шифрование Discord (aead_xchacha20_poly1305_rtpsize / xsalsa20) и возвращает (ssrc, opus_bytes)."""
+    if len(raw_packet) < 16:
+        return None, None
+    pt = raw_packet[1] & 0x7F
+    # Отбрасываем RTCP-пакеты (200..204)
+    if 72 <= (raw_packet[1] & 0x7F) <= 76:
+        return None, None
 
-        def wants_opus(self) -> bool:
-            return False
+    first_byte = raw_packet[0]
+    cc = first_byte & 0x0F
+    has_ext = bool(first_byte & 0x10)
+    header_len = 12 + cc * 4
+    if len(raw_packet) <= header_len + 4:
+        return None, None
 
-        def write(self, user, data):
-            if user is None or user.bot:
+    ssrc = struct.unpack(">I", raw_packet[8:12])[0]
+    secret_key = getattr(conn, "secret_key", None)
+    mode = getattr(conn, "mode", "")
+    if not secret_key or not isinstance(secret_key, (list, bytes, bytearray)):
+        return None, None
+
+    key_bytes = bytes(secret_key)
+
+    if mode == "aead_xchacha20_poly1305_rtpsize":
+        # В rtpsize заголовок включает 4-байтный префикс RTP-расширения (если X=1)
+        aad_len = header_len + (4 if has_ext else 0)
+        if len(raw_packet) < aad_len + 4 + 16:
+            return None, None
+        header = raw_packet[:aad_len]
+        nonce = bytearray(24)
+        nonce[:4] = raw_packet[-4:]
+        ciphertext = raw_packet[aad_len:-4]
+        box = nacl.secret.Aead(key_bytes)
+        plaintext = box.decrypt(ciphertext, header, bytes(nonce))
+        if has_ext and len(plaintext) >= 4:
+            ext_words = struct.unpack(">H", plaintext[2:4])[0]
+            ext_bytes = 4 + ext_words * 4
+            if len(plaintext) > ext_bytes:
+                plaintext = plaintext[ext_bytes:]
+        return ssrc, plaintext
+
+    # Fallback для старых режимов xsalsa20
+    header = raw_packet[:header_len]
+    box = nacl.secret.SecretBox(key_bytes)
+    nonce = bytearray(24)
+    if mode.endswith("_lite"):
+        nonce[:4] = raw_packet[-4:]
+        ciphertext = raw_packet[header_len:-4]
+    elif mode.endswith("_suffix"):
+        nonce[:] = raw_packet[-24:]
+        ciphertext = raw_packet[header_len:-24]
+    else:
+        nonce[:12] = header
+        ciphertext = raw_packet[header_len:]
+    plaintext = box.decrypt(ciphertext, bytes(nonce))
+    if has_ext and len(plaintext) >= 4:
+        ext_words = struct.unpack(">H", plaintext[2:4])[0]
+        ext_bytes = 4 + ext_words * 4
+        if len(plaintext) > ext_bytes:
+            plaintext = plaintext[ext_bytes:]
+    return ssrc, plaintext
+
+
+def _make_socket_callback(session: dict):
+    decoders = {}
+    ssrc_user_cache = {}
+
+    def _on_udp_packet(data: bytes):
+        vc = session.get("vc")
+        if vc is None or not vc.is_connected() or vc.is_playing():
+            return
+        conn = getattr(vc, "_connection", None)
+        if conn is None:
+            return
+
+        try:
+            ssrc, opus_payload = _decrypt_rtp_payload(conn, data)
+            if ssrc is None or not opus_payload:
                 return
-            vc = self.session.get("vc")
-            if vc and vc.is_playing():
+
+            # Определяем user_id по SSRC (или берём единственного собеседника в канале)
+            user_id = ssrc_user_cache.get(ssrc)
+            if user_id is None:
+                if hasattr(conn, "_get_user_id_from_ssrc"):
+                    user_id = conn._get_user_id_from_ssrc(ssrc)
+                if user_id is None:
+                    ws = getattr(conn, "ws", None)
+                    for obj in (conn, ws):
+                        for attr in ("_ssrc_to_id", "ssrc_map", "_ssrc_map"):
+                            mp = getattr(obj, attr, None)
+                            if isinstance(mp, dict) and ssrc in mp:
+                                user_id = mp[ssrc]
+                                break
+                if user_id is None and vc.channel:
+                    humans = [m.id for m in vc.channel.members if not m.bot]
+                    if len(humans) == 1:
+                        user_id = humans[0]
+                if user_id is not None:
+                    ssrc_user_cache[ssrc] = int(user_id)
+
+            # DAVE E2EE расшифровка кадра
+            dave_sess = getattr(conn, "dave_session", None)
+            if dave_sess is not None and davey is not None and user_id is not None:
+                try:
+                    dec_dave = dave_sess.decrypt(int(user_id), davey.MediaType.audio, bytes(opus_payload))
+                    if dec_dave:
+                        opus_payload = dec_dave
+                except Exception:
+                    pass
+
+            # Пропускаем пакеты тишины DTX (3 байта)
+            if len(opus_payload) <= 3:
                 return
 
-            uid = user.id
-            buffers = self.session["buffers"]
-            last_spoke = self.session["last_spoke"]
-            names = self.session["names"]
+            decoder = decoders.get(ssrc)
+            if decoder is None:
+                decoder = discord.opus.Decoder()
+                decoders[ssrc] = decoder
 
-            names[uid] = user.display_name
-            buf = buffers.setdefault(uid, bytearray())
-            buf.extend(data.pcm)
-            last_spoke[uid] = time.time()
+            pcm = decoder.decode(bytes(opus_payload), fec=False)
+            if not pcm:
+                return
+
+            speaker_key = int(user_id) if user_id is not None else int(ssrc)
+            if speaker_key not in session["names"] and vc.channel:
+                member = vc.channel.guild.get_member(speaker_key) if user_id else None
+                session["names"][speaker_key] = member.display_name if member else "Участник"
+
+            buf = session["buffers"].setdefault(speaker_key, bytearray())
+            buf.extend(pcm)
+            session["last_spoke"][speaker_key] = time.time()
 
             if len(buf) > 48000 * 4 * 12:
                 del buf[: 48000 * 4 * 2]
-
-        def cleanup(self):
+        except Exception:
             pass
+
+    return _on_udp_packet
 
 
 def _has_voice_trigger(text: str) -> bool:
@@ -559,10 +596,6 @@ async def voice_session_loop(guild_id: int):
             voice_sessions.pop(guild_id, None)
             break
 
-        if HAS_VOICE_RECV and getattr(vc, "_reader", None) and getattr(vc._reader, "router", None):
-            for dec in getattr(vc._reader.router, "decoders", {}).values():
-                dec._vc_ref = vc
-
         humans = [m for m in vc.channel.members if not m.bot]
         if humans:
             session["empty_since"] = None
@@ -570,8 +603,7 @@ async def voice_session_loop(guild_id: int):
             if session.get("empty_since") is None:
                 session["empty_since"] = time.time()
             elif time.time() - session["empty_since"] > 120:
-                await vc.disconnect(force=True)
-                voice_sessions.pop(guild_id, None)
+                await _cleanup_voice_session(guild_id)
                 break
 
         if vc.is_playing() or session.get("processing"):
@@ -581,7 +613,7 @@ async def voice_session_loop(guild_id: int):
         ready_uids = []
         for uid, ts in list(session["last_spoke"].items()):
             buf = session["buffers"].get(uid)
-            if buf and len(buf) > 38400 and (now - ts) >= 1.15:
+            if buf and len(buf) > 38400 and (now - ts) >= 1.1:
                 ready_uids.append(uid)
 
         if not ready_uids:
@@ -615,8 +647,7 @@ async def voice_session_loop(guild_id: int):
 
             if leave_requested:
                 await speak_in_vc(vc, "Ладно, бывайте.", session["lock"])
-                await vc.disconnect(force=True)
-                voice_sessions.pop(guild_id, None)
+                await _cleanup_voice_session(guild_id)
                 break
 
             if jazz_requested:
@@ -648,22 +679,38 @@ async def voice_session_loop(guild_id: int):
             session["processing"] = False
 
 
+async def _cleanup_voice_session(guild_id: int):
+    old = voice_sessions.pop(guild_id, None)
+    if not old:
+        return
+    vc = old.get("vc")
+    cb = old.get("callback")
+    if vc:
+        conn = getattr(vc, "_connection", None)
+        reader = getattr(conn, "_socket_reader", None) if conn else None
+        if reader and cb:
+            try:
+                reader.unregister(cb)
+            except Exception:
+                pass
+        if vc.is_connected():
+            try:
+                await vc.disconnect(force=True)
+            except Exception:
+                pass
+
+
 async def join_voice_channel(channel: discord.VoiceChannel, text_channel: discord.abc.Messageable, silent_entry: bool = False):
     guild_id = channel.guild.id
 
     if not silent_entry and not GROQ_API_KEY:
         await text_channel.send("Добавь `GROQ_API_KEY` в переменные на Alwaysdata, чтобы я могла слышать микрофоны в войсе!")
-        return
+        return None
 
-    old = voice_sessions.pop(guild_id, None)
-    if old and old.get("vc") and old["vc"].is_connected():
-        await old["vc"].disconnect(force=True)
+    await _cleanup_voice_session(guild_id)
 
     try:
-        if HAS_VOICE_RECV and not silent_entry:
-            vc = await channel.connect(cls=voice_recv.VoiceRecvClient, self_deaf=False)
-        else:
-            vc = await channel.connect(self_deaf=False)
+        vc = await channel.connect(self_deaf=False)
     except Exception as e:
         await text_channel.send(f"Не смогла залететь в войс: `{e}`")
         return None
@@ -676,14 +723,28 @@ async def join_voice_channel(channel: discord.VoiceChannel, text_channel: discor
         "lock": asyncio.Lock(),
         "processing": False,
         "empty_since": None,
+        "callback": None,
     }
     voice_sessions[guild_id] = session
 
-    if HAS_VOICE_RECV and not silent_entry:
-        vc.listen(YumiAudioSink(session))
+    # Ждём завершения DAVE/MLS рукопожатия
+    for _ in range(25):
+        conn = getattr(vc, "_connection", None)
+        dave_sess = getattr(conn, "dave_session", None)
+        if dave_sess and getattr(conn, "can_encrypt", False):
+            break
+        await asyncio.sleep(0.2)
+
+    if not silent_entry:
+        conn = getattr(vc, "_connection", None)
+        reader = getattr(conn, "_socket_reader", None) if conn else None
+        if reader is not None:
+            cb = _make_socket_callback(session)
+            session["callback"] = cb
+            reader.register(cb)
 
     bot.loop.create_task(voice_session_loop(guild_id))
-    await asyncio.sleep(3.5)
+    await asyncio.sleep(0.6)
     if not silent_entry:
         await speak_in_vc(vc, "Йоу, я залетела. Если чё — зови по имени.", session["lock"])
     return session
@@ -744,7 +805,7 @@ async def evening_quiet_watcher():
 async def on_ready():
     print(
         f"Бот запущен как {bot.user} (ID: {bot.user.id}) | "
-        f"opus={discord.opus.is_loaded()} | voice_recv={HAS_VOICE_RECV}"
+        f"opus={discord.opus.is_loaded()} | davey={davey is not None}"
     )
 
     await bot.change_presence(
@@ -818,8 +879,7 @@ async def on_message(message: discord.Message):
                 if sess:
                     await play_jazz_in_vc(sess["vc"], sess["lock"])
                     await asyncio.sleep(0.8)
-                    await sess["vc"].disconnect(force=True)
-                    voice_sessions.pop(gid, None)
+                    await _cleanup_voice_session(gid)
             return
 
         if any(w in content_lower for w in ("зайди в войс", "заходи в войс", "залетай в войс", "иди в войс", "в войс")):
@@ -835,11 +895,8 @@ async def on_message(message: discord.Message):
             "выйди из войса", "выходи из войса", "выйди с войса", "выходи с войса",
             "ливай с войса", "уйди из войса", "отключись от войса"
         )):
-            for gid, sess in list(voice_sessions.items()):
-                vc = sess.get("vc")
-                if vc and vc.is_connected():
-                    await vc.disconnect(force=True)
-                voice_sessions.pop(gid, None)
+            for gid in list(voice_sessions.keys()):
+                await _cleanup_voice_session(gid)
             await message.reply("Всё, вышла.", mention_author=False)
             return
 
