@@ -213,7 +213,7 @@ def ask_llm(channel_id: int, user_name: str, text: str, image_urls: list = None,
             reply_text = _call_chat_api(
                 "https://openrouter.ai/api/v1/chat/completions",
                 OPENROUTER_API_KEY,
-                "openrouter/auto",
+                "openrouter/free",
                 messages,
                 or_headers,
             )
