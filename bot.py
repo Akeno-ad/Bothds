@@ -39,15 +39,22 @@ try:
 except Exception:
     davey = None
 
-# Патчим бинарный обработчик DiscordVoiceWebSocket под davey 0.2.0 (обязательный prepare_transition)
+# Глобальная таблица SSRC -> Discord User ID (заполняется из op=5 SPEAKING)
+GLOBAL_SSRC_TO_USER = {}
+
+# Патчим бинарный и JSON обработчики DiscordVoiceWebSocket под davey 0.2.0
 _orig_recv_msg = _dgw.DiscordVoiceWebSocket.received_message
 _orig_recv_bin = _dgw.DiscordVoiceWebSocket.received_binary_message
 
 
 async def _debug_recv_msg(self, msg):
     op = msg.get("op")
-    if op in (21, 22, 23, 24) or op == getattr(self, "SESSION_DESCRIPTION", -1):
-        print(f"[Voice WS JSON] op={op} d={msg.get('d')}")
+    d = msg.get("d")
+    if op == 5 and isinstance(d, dict):
+        uid = d.get("user_id")
+        ssrc = d.get("ssrc")
+        if uid is not None and ssrc is not None:
+            GLOBAL_SSRC_TO_USER[int(ssrc)] = int(uid)
     return await _orig_recv_msg(self, msg)
 
 
@@ -88,6 +95,10 @@ async def _debug_recv_bin(self, msg: bytes):
                 if tid != 0:
                     state.dave_pending_transitions[tid] = state.dave_protocol_version
                     await self.send_transition_ready(tid)
+                print(
+                    f"[DAVE commit OK] tid={tid} ready={ds.ready} can_enc={ds.can_encrypt} "
+                    f"epoch={ds.epoch} users={ds.get_user_ids()}"
+                )
                 return
             except Exception as e:
                 print(f"[DAVE commit ERR] tid={tid} len={len(msg[5:])} err={e}")
@@ -102,6 +113,10 @@ async def _debug_recv_bin(self, msg: bytes):
                 if tid != 0:
                     state.dave_pending_transitions[tid] = state.dave_protocol_version
                     await self.send_transition_ready(tid)
+                print(
+                    f"[DAVE welcome OK] tid={tid} ready={ds.ready} can_enc={ds.can_encrypt} "
+                    f"epoch={ds.epoch} users={ds.get_user_ids()}"
+                )
                 return
             except Exception as e:
                 print(f"[DAVE welcome ERR] tid={tid} len={len(msg[5:])} err={e}")
@@ -595,7 +610,6 @@ def _decrypt_rtp_payload(conn, raw_packet: bytes):
 
 def _make_socket_callback(session: dict):
     decoders = {}
-    ssrc_user_cache = {}
 
     def _on_udp_packet(data: bytes):
         vc = session.get("vc")
@@ -610,31 +624,25 @@ def _make_socket_callback(session: dict):
             if ssrc is None or not opus_payload:
                 return
 
-            user_id = ssrc_user_cache.get(ssrc)
+            user_id = GLOBAL_SSRC_TO_USER.get(int(ssrc))
+            if user_id is None and hasattr(conn, "_get_user_id_from_ssrc"):
+                uid_tmp = conn._get_user_id_from_ssrc(ssrc)
+                if uid_tmp is not None:
+                    user_id = int(uid_tmp)
+                    GLOBAL_SSRC_TO_USER[int(ssrc)] = user_id
+
+            if user_id is None and vc.channel:
+                humans = [m.id for m in vc.channel.members if not m.bot]
+                if len(humans) == 1:
+                    user_id = int(humans[0])
+                    GLOBAL_SSRC_TO_USER[int(ssrc)] = user_id
+
+            # Пока не знаем точный Discord User ID для SSRC — не декодируем мусор
             if user_id is None:
-                if hasattr(conn, "_get_user_id_from_ssrc"):
-                    user_id = conn._get_user_id_from_ssrc(ssrc)
-                if user_id is None:
-                    ws = getattr(conn, "ws", None)
-                    for obj in (conn, ws):
-                        for attr in ("_ssrc_to_id", "ssrc_map", "_ssrc_map"):
-                            mp = getattr(obj, attr, None)
-                            if isinstance(mp, dict) and ssrc in mp:
-                                user_id = mp[ssrc]
-                                break
-                if user_id is None and vc.channel:
-                    humans = [m.id for m in vc.channel.members if not m.bot]
-                    if len(humans) == 1:
-                        user_id = humans[0]
-                if user_id is not None:
-                    user_id = int(user_id)
-                    ssrc_user_cache[ssrc] = user_id
-                    # Сбрасываем временный буфер по SSRC, чтобы не было дублей
-                    session["buffers"].pop(int(ssrc), None)
-                    session["last_spoke"].pop(int(ssrc), None)
+                return
 
             dave_sess = getattr(conn, "dave_session", None)
-            if dave_sess is not None and davey is not None and user_id is not None:
+            if dave_sess is not None and davey is not None:
                 dec_dave = dave_sess.decrypt(int(user_id), davey.MediaType.audio, bytes(opus_payload))
                 if dec_dave:
                     opus_payload = dec_dave
@@ -651,9 +659,9 @@ def _make_socket_callback(session: dict):
             if not pcm:
                 return
 
-            speaker_key = int(user_id) if user_id is not None else int(ssrc)
+            speaker_key = int(user_id)
             if speaker_key not in session["names"] and vc.channel:
-                member = vc.channel.guild.get_member(speaker_key) if user_id else None
+                member = vc.channel.guild.get_member(speaker_key)
                 session["names"][speaker_key] = member.display_name if member else "Участник"
 
             buf = session["buffers"].setdefault(speaker_key, bytearray())
