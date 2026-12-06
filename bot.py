@@ -441,7 +441,6 @@ def _decrypt_rtp_payload(conn, raw_packet: bytes):
     """Снимает транспортное шифрование Discord (aead_xchacha20_poly1305_rtpsize / xsalsa20) и возвращает (ssrc, opus_bytes)."""
     if len(raw_packet) < 16:
         return None, None
-    pt = raw_packet[1] & 0x7F
     # Отбрасываем RTCP-пакеты (200..204)
     if 72 <= (raw_packet[1] & 0x7F) <= 76:
         return None, None
@@ -462,7 +461,6 @@ def _decrypt_rtp_payload(conn, raw_packet: bytes):
     key_bytes = bytes(secret_key)
 
     if mode == "aead_xchacha20_poly1305_rtpsize":
-        # В rtpsize заголовок включает 4-байтный префикс RTP-расширения (если X=1)
         aad_len = header_len + (4 if has_ext else 0)
         if len(raw_packet) < aad_len + 4 + 16:
             return None, None
@@ -479,7 +477,6 @@ def _decrypt_rtp_payload(conn, raw_packet: bytes):
                 plaintext = plaintext[ext_bytes:]
         return ssrc, plaintext
 
-    # Fallback для старых режимов xsalsa20
     header = raw_packet[:header_len]
     box = nacl.secret.SecretBox(key_bytes)
     nonce = bytearray(24)
@@ -518,7 +515,6 @@ def _make_socket_callback(session: dict):
             if ssrc is None or not opus_payload:
                 return
 
-            # Определяем user_id по SSRC (или берём единственного собеседника в канале)
             user_id = ssrc_user_cache.get(ssrc)
             if user_id is None:
                 if hasattr(conn, "_get_user_id_from_ssrc"):
@@ -545,10 +541,14 @@ def _make_socket_callback(session: dict):
                     dec_dave = dave_sess.decrypt(int(user_id), davey.MediaType.audio, bytes(opus_payload))
                     if dec_dave:
                         opus_payload = dec_dave
-                except Exception:
-                    pass
+                except Exception as e:
+                    if not session.get("_logged_dave_err"):
+                        session["_logged_dave_err"] = True
+                        print(
+                            f"[DAVE decrypt err] uid={user_id} ready={dave_sess.ready} "
+                            f"epoch={dave_sess.epoch} users={dave_sess.get_user_ids()} err={e}"
+                        )
 
-            # Пропускаем пакеты тишины DTX (3 байта)
             if len(opus_payload) <= 3:
                 return
 
@@ -727,7 +727,6 @@ async def join_voice_channel(channel: discord.VoiceChannel, text_channel: discor
     }
     voice_sessions[guild_id] = session
 
-    # Ждём завершения DAVE/MLS рукопожатия
     for _ in range(25):
         conn = getattr(vc, "_connection", None)
         dave_sess = getattr(conn, "dave_session", None)
@@ -735,8 +734,15 @@ async def join_voice_channel(channel: discord.VoiceChannel, text_channel: discor
             break
         await asyncio.sleep(0.2)
 
+    conn = getattr(vc, "_connection", None)
+    ds = getattr(conn, "dave_session", None)
+    print(
+        f"[DAVE status] ds={ds is not None} can_encrypt={getattr(conn, 'can_encrypt', None)} "
+        f"ready={getattr(ds, 'ready', None)} epoch={getattr(ds, 'epoch', None)} "
+        f"users={ds.get_user_ids() if ds else None}"
+    )
+
     if not silent_entry:
-        conn = getattr(vc, "_connection", None)
         reader = getattr(conn, "_socket_reader", None) if conn else None
         if reader is not None:
             cb = _make_socket_callback(session)
