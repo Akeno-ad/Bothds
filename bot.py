@@ -11,6 +11,7 @@ import struct
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 import wave
@@ -150,19 +151,25 @@ def _call_chat_api(url: str, api_key: str, model: str, messages: list, extra_hea
         "messages": messages,
         "temperature": 0.9,
         "frequency_penalty": 0.4,
-        "max_tokens": 320,
+        "max_tokens": 600,
     }).encode("utf-8")
 
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     }
     if extra_headers:
         headers.update(extra_headers)
 
     req = urllib.request.Request(url, data=payload, headers=headers)
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="ignore")
+        host = url.split("/")[2]
+        raise RuntimeError(f"HTTP {e.code} [{host}]: {err_body[:150]}")
 
     msg = data["choices"][0]["message"]
     raw_content = (msg.get("content") or "").strip()
@@ -203,7 +210,7 @@ def ask_llm(channel_id: int, user_name: str, text: str, image_urls: list = None,
     reply_text = ""
     last_err = None
 
-    # Основной провайдер — OpenRouter (свободный выбор модели через auto)
+    # Строго OpenRouter (без резервного Groq)
     if OPENROUTER_API_KEY:
         or_headers = {
             "HTTP-Referer": "https://akeno.alwaysdata.net",
@@ -219,18 +226,8 @@ def ask_llm(channel_id: int, user_name: str, text: str, image_urls: list = None,
             )
         except Exception as e:
             last_err = e
-
-    # Резервный вариант через Groq, если OpenRouter не ответил
-    if not reply_text and GROQ_API_KEY and not image_urls:
-        try:
-            reply_text = _call_chat_api(
-                "https://api.groq.com/openai/v1/chat/completions",
-                GROQ_API_KEY,
-                "llama-3.3-70b-versatile",
-                messages,
-            )
-        except Exception as e:
-            last_err = e
+    else:
+        last_err = "не задан OPENROUTER_API_KEY"
 
     if not reply_text:
         reply_text = f"Чёт я подвисла, повтори ещё раз ({last_err or 'пустой ответ'})."
