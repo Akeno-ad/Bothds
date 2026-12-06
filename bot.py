@@ -39,7 +39,7 @@ try:
 except Exception:
     davey = None
 
-# Логируем DAVE/MLS пакеты голосового шлюза и ошибки commit/welcome
+# Логируем DAVE/MLS пакеты голосового шлюза и завершаем переход при tid == 0
 _orig_recv_msg = _dgw.DiscordVoiceWebSocket.received_message
 _orig_recv_bin = _dgw.DiscordVoiceWebSocket.received_binary_message
 
@@ -80,7 +80,12 @@ async def _debug_recv_bin(self, msg: bytes):
             tid = struct.unpack_from(">H", msg, 3)[0]
             try:
                 ds.process_commit(msg[5:])
-                print(f"[DAVE process_commit OK] tid={tid} ready={ds.ready}")
+                if tid == 0:
+                    try:
+                        ds.execute_transition(0)
+                    except Exception as ex0:
+                        print(f"[DAVE exec0 note] {ex0}")
+                print(f"[DAVE process_commit OK] tid={tid} ready={ds.ready} can_enc={ds.can_encrypt}")
                 if tid != 0:
                     state.dave_pending_transitions[tid] = state.dave_protocol_version
                     await self.send_transition_ready(tid)
@@ -94,7 +99,12 @@ async def _debug_recv_bin(self, msg: bytes):
             tid = struct.unpack_from(">H", msg, 3)[0]
             try:
                 ds.process_welcome(msg[5:])
-                print(f"[DAVE process_welcome OK] tid={tid} ready={ds.ready}")
+                if tid == 0:
+                    try:
+                        ds.execute_transition(0)
+                    except Exception as ex0:
+                        print(f"[DAVE welcome exec0 note] {ex0}")
+                print(f"[DAVE process_welcome OK] tid={tid} ready={ds.ready} can_enc={ds.can_encrypt}")
                 if tid != 0:
                     state.dave_pending_transitions[tid] = state.dave_protocol_version
                     await self.send_transition_ready(tid)
