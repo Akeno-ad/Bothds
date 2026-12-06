@@ -558,9 +558,9 @@ def _decrypt_rtp_payload(conn, raw_packet: bytes):
         ciphertext = raw_packet[aad_len:-4]
         box = nacl.secret.Aead(key_bytes)
         plaintext = box.decrypt(ciphertext, header, bytes(nonce))
-        if has_ext and len(plaintext) >= 4:
-            ext_words = struct.unpack(">H", plaintext[2:4])[0]
-            ext_bytes = 4 + ext_words * 4
+        if has_ext:
+            ext_words = struct.unpack(">H", raw_packet[header_len + 2 : header_len + 4])[0]
+            ext_bytes = ext_words * 4
             if len(plaintext) > ext_bytes:
                 plaintext = plaintext[ext_bytes:]
         return ssrc, plaintext
