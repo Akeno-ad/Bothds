@@ -24,6 +24,14 @@ from gtts import gTTS
 
 print = functools.partial(print, flush=True)
 
+if not discord.opus.is_loaded():
+    for _opus_name in ("libopus.so.0", "libopus.so", "/usr/lib/x86_64-linux-gnu/libopus.so.0"):
+        try:
+            discord.opus.load_opus(_opus_name)
+            break
+        except Exception:
+            pass
+
 try:
     import davey
 except Exception:
@@ -59,25 +67,51 @@ VOICE_TRIGGER_WORDS = ("юми", "юмы", "юме", "юму", "юля", "юни
 if HAS_VOICE_RECV and vr_opus is not None:
     _orig_decode_packet = vr_opus.PacketDecoder._decode_packet
 
+    def _find_user_id_for_ssrc(vc, ssrc: int):
+        if vc is None:
+            return None
+        conn = getattr(vc, "_connection", None)
+        if conn and hasattr(conn, "_get_user_id_from_ssrc"):
+            uid = conn._get_user_id_from_ssrc(ssrc)
+            if uid is not None:
+                return uid
+        candidates = [
+            vc,
+            conn,
+            getattr(vc, "ws", None),
+            getattr(conn, "ws", None),
+            getattr(vc, "_reader", None),
+        ]
+        for obj in candidates:
+            if obj is None:
+                continue
+            for attr in ("_ssrc_to_id", "ssrc_map", "_ssrc_map", "user_ssrc_map"):
+                mapping = getattr(obj, attr, None)
+                if isinstance(mapping, dict):
+                    if ssrc in mapping:
+                        return mapping[ssrc]
+                    for k, v in mapping.items():
+                        if v == ssrc:
+                            return k
+        # Если в канале только 1 человек кроме бота — подставляем его ID для расшифровки DAVE
+        ch = getattr(vc, "channel", None)
+        if ch is not None:
+            humans = [m.id for m in ch.members if not m.bot]
+            if len(humans) == 1:
+                return humans[0]
+        return None
+
     def _dave_decode_packet(self, packet):
-        raw = packet.decrypted_data
+        raw = getattr(packet, "decrypted_data", None)
         ssrc = getattr(self, "ssrc", None) or getattr(packet, "ssrc", None)
-        if raw and ssrc is not None:
+        if raw and ssrc is not None and davey is not None:
             try:
                 vc = getattr(self, "_vc_ref", None)
                 conn = getattr(vc, "_connection", None) if vc else None
                 dave_sess = getattr(conn, "dave_session", None) if conn else None
-                user_id = None
-                if conn and hasattr(conn, "_get_user_id_from_ssrc"):
-                    user_id = conn._get_user_id_from_ssrc(ssrc)
-                if user_id is None and vc is not None:
-                    for obj in (vc, getattr(vc, "ws", None), getattr(vc, "_reader", None)):
-                        mapping = getattr(obj, "_ssrc_to_id", None)
-                        if isinstance(mapping, dict) and ssrc in mapping:
-                            user_id = mapping[ssrc]
-                            break
-                if dave_sess is not None and user_id is not None and davey is not None:
-                    decrypted = dave_sess.decrypt(user_id, davey.MediaType.audio, bytes(raw))
+                user_id = _find_user_id_for_ssrc(vc, ssrc)
+                if dave_sess is not None and user_id is not None:
+                    decrypted = dave_sess.decrypt(int(user_id), davey.MediaType.audio, bytes(raw))
                     if decrypted:
                         packet.decrypted_data = decrypted
             except Exception:
@@ -214,7 +248,6 @@ def ask_llm(channel_id: int, user_name: str, text: str, image_urls: list = None,
     reply_text = ""
     last_err = None
 
-    # Строго OpenRouter (2 попытки на случай пустого ответа от бесплатной модели)
     if OPENROUTER_API_KEY:
         or_headers = {
             "HTTP-Referer": "https://akeno.alwaysdata.net",
@@ -709,7 +742,10 @@ async def evening_quiet_watcher():
 
 @bot.event
 async def on_ready():
-    print(f"Бот запущен как {bot.user} (ID: {bot.user.id}) | voice_recv={HAS_VOICE_RECV}")
+    print(
+        f"Бот запущен как {bot.user} (ID: {bot.user.id}) | "
+        f"opus={discord.opus.is_loaded()} | voice_recv={HAS_VOICE_RECV}"
+    )
 
     await bot.change_presence(
         status=discord.Status.online,
@@ -759,7 +795,7 @@ async def on_message(message: discord.Message):
     content_lower = (message.content or "").lower()
 
     if is_dm or is_mentioned or "юми" in content_lower:
-        if "навали джаз" in content_lower or "навалить джаз" in content_lower:
+        if "навали джаз" in content_lower or "навалить джаз" in content_lower or "джазу" in content_lower:
             target_vc = _get_author_voice_channel(message)
             if not target_vc:
                 await message.reply("Так ты в войс сначала зайди, кому я джаз наваливать буду?", mention_author=False)
