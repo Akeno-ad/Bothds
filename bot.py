@@ -41,6 +41,7 @@ except Exception:
 
 # Глобальная таблица SSRC -> Discord User ID (заполняется из op=5 SPEAKING)
 GLOBAL_SSRC_TO_USER = {}
+whisper_cooldown_until = 0.0
 
 # Патчим бинарный и JSON обработчики DiscordVoiceWebSocket под davey 0.2.0
 _orig_recv_msg = _dgw.DiscordVoiceWebSocket.received_message
@@ -50,11 +51,25 @@ _orig_recv_bin = _dgw.DiscordVoiceWebSocket.received_binary_message
 async def _debug_recv_msg(self, msg):
     op = msg.get("op")
     d = msg.get("d")
+    state = getattr(self, "_connection", None)
+    ds = getattr(state, "dave_session", None)
+
     if op == 5 and isinstance(d, dict):
         uid = d.get("user_id")
         ssrc = d.get("ssrc")
         if uid is not None and ssrc is not None:
             GLOBAL_SSRC_TO_USER[int(ssrc)] = int(uid)
+
+    elif op == 22 and isinstance(d, dict) and ds is not None and davey is not None:
+        tid = d.get("transition_id")
+        if tid is not None:
+            try:
+                ds.execute_transition(int(tid))
+                if hasattr(state, "dave_pending_transitions"):
+                    state.dave_pending_transitions.pop(int(tid), None)
+            except Exception as e:
+                print(f"[DAVE op22 exec err] tid={tid} err={e}")
+
     return await _orig_recv_msg(self, msg)
 
 
@@ -95,10 +110,6 @@ async def _debug_recv_bin(self, msg: bytes):
                 if tid != 0:
                     state.dave_pending_transitions[tid] = state.dave_protocol_version
                     await self.send_transition_ready(tid)
-                print(
-                    f"[DAVE commit OK] tid={tid} ready={ds.ready} can_enc={ds.can_encrypt} "
-                    f"epoch={ds.epoch} users={ds.get_user_ids()}"
-                )
                 return
             except Exception as e:
                 print(f"[DAVE commit ERR] tid={tid} len={len(msg[5:])} err={e}")
@@ -113,10 +124,6 @@ async def _debug_recv_bin(self, msg: bytes):
                 if tid != 0:
                     state.dave_pending_transitions[tid] = state.dave_protocol_version
                     await self.send_transition_ready(tid)
-                print(
-                    f"[DAVE welcome OK] tid={tid} ready={ds.ready} can_enc={ds.can_encrypt} "
-                    f"epoch={ds.epoch} users={ds.get_user_ids()}"
-                )
                 return
             except Exception as e:
                 print(f"[DAVE welcome ERR] tid={tid} len={len(msg[5:])} err={e}")
@@ -132,6 +139,8 @@ _dgw.DiscordVoiceWebSocket.received_binary_message = _debug_recv_bin
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+FISH_API_KEY = os.getenv("FISH_API_KEY", "sk-fish-hIsJ2qj5ENw1qyDTFIIrQgAd0mAy8ckxn7q5CZWJiZI")
+FISH_VOICE_ID = os.getenv("FISH_VOICE_ID", "6dc11f3f67a543f6ad4537a4a347e224")
 MY_USER_ID = os.getenv("MY_USER_ID")
 MAIN_CHANNEL_ID = os.getenv("MAIN_CHANNEL_ID")
 PORT = int(os.getenv("PORT", 8100))
@@ -146,8 +155,12 @@ if not os.path.exists(FFMPEG_BIN):
 
 VOICE_TRIGGER_WORDS = ("юми", "юмы", "юме", "юму", "юля", "юни", "юмей", "yumi")
 
+# Текущий голосовой движок: "gtts" (стандартный) или "fish" (Fish Audio)
+CURRENT_VOICE_MODE = "gtts"
+
 SYSTEM_PROMPT = (
     "Ты — Юми, обычная девчонка в Discord, не ИИ и не бот-помощник. "
+    "Всегда говори о себе в женском роде («рада», «поняла», «зашла», «слышала», «хотела»). "
     "Общайся максимально просто, живо и на «ты», как своя в доску подруга в переписке. "
     "Зеркаль тон собеседника: если с тобой нормально — болтай легко, с юмором и подколами; "
     "если на тебя быкуют, грубят или стебутся — отвечай тем же, дерзко, с сарказмом или крепким словцом, не терпи. "
@@ -326,7 +339,8 @@ def ask_llm(
 
 
 def transcribe_pcm_groq(pcm_bytes: bytes) -> str:
-    if not GROQ_API_KEY or len(pcm_bytes) < 38400:
+    global whisper_cooldown_until
+    if not GROQ_API_KEY or len(pcm_bytes) < 38400 or time.time() < whisper_cooldown_until:
         return ""
 
     sample_count = len(pcm_bytes) // 2
@@ -382,6 +396,8 @@ def transcribe_pcm_groq(pcm_bytes: bytes) -> str:
         return text
     except urllib.error.HTTPError as e:
         err_body = e.read().decode("utf-8", errors="ignore")
+        if e.code == 429:
+            whisper_cooldown_until = time.time() + 12.0
         print(f"[Whisper HTTP {e.code}] {err_body[:150]}")
         return ""
     except Exception as e:
@@ -396,9 +412,76 @@ def _clean_text_for_tts(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _generate_gtts_file(text: str, path: str):
+def _generate_fish_tts(text: str, path: str):
+    payload = json.dumps({
+        "text": text,
+        "reference_id": FISH_VOICE_ID,
+        "format": "mp3",
+        "mp3_bitrate": 128,
+        "normalize": True,
+        "latency": "balanced",
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        "https://api.fish.audio/v1/tts",
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {FISH_API_KEY}",
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        audio_bytes = resp.read()
+    if len(audio_bytes) < 200:
+        raise RuntimeError("Fish Audio вернул пустой аудиофайл")
+    with open(path, "wb") as f:
+        f.write(audio_bytes)
+
+
+def _generate_tts_file(text: str, path: str):
+    if CURRENT_VOICE_MODE == "fish" and FISH_API_KEY and FISH_VOICE_ID:
+        try:
+            _generate_fish_tts(text, path)
+            return
+        except Exception as e:
+            print(f"[Fish TTS fallback to gTTS] {e}")
+
     tts = gTTS(text=text, lang="ru", slow=False)
     tts.save(path)
+
+
+def _parse_voice_switch_command(text: str):
+    """Проверяет, просит ли пользователь переключить голос. Возвращает ('fish'|'gtts'|'status', ответ) или None."""
+    low = text.lower()
+    if not any(k in low for k in ("голос", "озвуч", "тембр")):
+        return None
+
+    if any(w in low for w in ("фиш", "fish", "мит", "нейро", "красивый", "новый", "другой", "рыб")):
+        return ("fish", "Окей, врубила голос из Fish Audio. Ну как тебе теперь?")
+
+    if any(w in low for w in ("обычн", "стандарт", "гугл", "gtts", "верни", "назад", "обратно", "старый", "дефолт")):
+        return ("gtts", "Вернула свой обычный стандартный голос.")
+
+    if any(w in low for w in ("какой", "список", "какие", "проверь")):
+        label = "Fish Audio (Мита)" if CURRENT_VOICE_MODE == "fish" else "стандартный (gTTS)"
+        return ("status", f"Сейчас стоит {label}. Можешь сказать «смени голос на фиш» или «верни обычный голос».")
+
+    return None
+
+
+async def _wait_until_can_encrypt(vc: discord.VoiceClient, max_wait: float = 2.0) -> bool:
+    conn = getattr(vc, "_connection", None) if vc else None
+    if conn is None:
+        return False
+    deadline = time.time() + max_wait
+    while time.time() < deadline:
+        ds = getattr(conn, "dave_session", None)
+        if ds is None or getattr(ds, "can_encrypt", False):
+            return True
+        await asyncio.sleep(0.1)
+    ds = getattr(conn, "dave_session", None)
+    return ds is None or getattr(ds, "can_encrypt", False)
 
 
 async def speak_in_vc(vc: discord.VoiceClient, text: str, voice_lock: asyncio.Lock, session: dict = None):
@@ -409,9 +492,13 @@ async def speak_in_vc(vc: discord.VoiceClient, text: str, voice_lock: asyncio.Lo
     async with voice_lock:
         if not vc.is_connected():
             return
+        if not await _wait_until_can_encrypt(vc, max_wait=2.0):
+            print("[TTS skip] DAVE can_encrypt is still False (NotReady)")
+            return
+
         tmp_mp3 = os.path.join(tempfile.gettempdir(), f"yumi_{uuid.uuid4().hex}.mp3")
         try:
-            await bot.loop.run_in_executor(None, _generate_gtts_file, clean, tmp_mp3)
+            await bot.loop.run_in_executor(None, _generate_tts_file, clean, tmp_mp3)
             file_size = os.path.getsize(tmp_mp3) if os.path.exists(tmp_mp3) else 0
             if file_size < 100:
                 return
@@ -489,6 +576,10 @@ async def play_jazz_in_vc(vc: discord.VoiceClient, voice_lock: asyncio.Lock, ses
     async with voice_lock:
         if not vc.is_connected():
             return
+        if not await _wait_until_can_encrypt(vc, max_wait=2.0):
+            print("[Jazz skip] DAVE can_encrypt is still False (NotReady)")
+            return
+
         tmp_wav = os.path.join(tempfile.gettempdir(), f"yumi_jazz_{uuid.uuid4().hex}.wav")
         try:
             await bot.loop.run_in_executor(None, _generate_jazz_wav, tmp_wav)
@@ -637,7 +728,6 @@ def _make_socket_callback(session: dict):
                     user_id = int(humans[0])
                     GLOBAL_SSRC_TO_USER[int(ssrc)] = user_id
 
-            # Пока не знаем точный Discord User ID для SSRC — не декодируем мусор
             if user_id is None:
                 return
 
@@ -682,6 +772,7 @@ def _has_voice_trigger(text: str) -> bool:
 
 
 async def voice_session_loop(guild_id: int):
+    global CURRENT_VOICE_MODE
     await bot.wait_until_ready()
     while not bot.is_closed():
         await asyncio.sleep(0.25)
@@ -708,10 +799,12 @@ async def voice_session_loop(guild_id: int):
             continue
 
         now = time.time()
+        pause_needed = 1.05 if len(humans) >= 3 else 0.65
+        min_buf = 57600 if len(humans) >= 3 else 38400
         ready_uids = []
         for uid, ts in list(session["last_spoke"].items()):
             buf = session["buffers"].get(uid)
-            if buf and len(buf) > 38400 and (now - ts) >= 0.65:
+            if buf and len(buf) > min_buf and (now - ts) >= pause_needed:
                 ready_uids.append(uid)
 
         if not ready_uids:
@@ -722,6 +815,7 @@ async def voice_session_loop(guild_id: int):
             triggered_utterances = []
             leave_requested = False
             jazz_requested = False
+            voice_switch_reply = None
             in_active_window = (now - session.get("last_bot_spoke", 0.0)) <= 18.0
 
             for uid in ready_uids:
@@ -736,16 +830,20 @@ async def voice_session_loop(guild_id: int):
                     server_feed.append(f"[Войс #{vc.channel.name}] {user_name}: {clean_heard}")
 
                     low_h = clean_heard.lower()
-                    if any(w in low_h for w in ("выйди из войса", "выйди с войса", "ливай с войса", "отключись")) and (
-                        _has_voice_trigger(clean_heard) or in_active_window
-                    ):
+                    called = _has_voice_trigger(clean_heard) or in_active_window
+                    if any(w in low_h for w in ("выйди из войса", "выйди с войса", "ливай с войса", "отключись")) and called:
                         leave_requested = True
-                    elif ("навали джаз" in low_h or "джазу" in low_h) and (
-                        _has_voice_trigger(clean_heard) or in_active_window
-                    ):
+                    elif ("навали джаз" in low_h or "джазу" in low_h) and called:
                         jazz_requested = True
-                    elif _has_voice_trigger(clean_heard) or in_active_window:
-                        triggered_utterances.append((user_name, clean_heard))
+                    elif called:
+                        sw = _parse_voice_switch_command(clean_heard)
+                        if sw is not None:
+                            new_mode, sw_text = sw
+                            if new_mode in ("fish", "gtts"):
+                                CURRENT_VOICE_MODE = new_mode
+                            voice_switch_reply = sw_text
+                        else:
+                            triggered_utterances.append((user_name, clean_heard))
 
             if leave_requested:
                 await speak_in_vc(vc, "Ладно, бывайте.", session["lock"], session)
@@ -754,6 +852,11 @@ async def voice_session_loop(guild_id: int):
 
             if jazz_requested:
                 await play_jazz_in_vc(vc, session["lock"], session)
+                continue
+
+            if voice_switch_reply:
+                print(f"[Voice mode] {CURRENT_VOICE_MODE} -> {voice_switch_reply}")
+                await speak_in_vc(vc, voice_switch_reply, session["lock"], session)
                 continue
 
             if triggered_utterances:
@@ -950,7 +1053,7 @@ def _get_author_voice_channel(message: discord.Message):
 
 @bot.event
 async def on_message(message: discord.Message):
-    global last_server_msg_time, last_spontaneous_reply_time
+    global last_server_msg_time, last_spontaneous_reply_time, CURRENT_VOICE_MODE
 
     if message.author.bot:
         return
@@ -960,6 +1063,18 @@ async def on_message(message: discord.Message):
     content_lower = (message.content or "").lower()
 
     if is_dm or is_mentioned or "юми" in content_lower:
+        sw_cmd = _parse_voice_switch_command(content_lower)
+        if sw_cmd is not None:
+            new_mode, sw_text = sw_cmd
+            if new_mode in ("fish", "gtts"):
+                CURRENT_VOICE_MODE = new_mode
+            await message.reply(sw_text, mention_author=False)
+            for sess in list(voice_sessions.values()):
+                vc_active = sess.get("vc")
+                if vc_active and vc_active.is_connected():
+                    await speak_in_vc(vc_active, sw_text, sess["lock"], sess)
+            return
+
         if "навали джаз" in content_lower or "навалить джаз" in content_lower or "джазу" in content_lower:
             target_vc = _get_author_voice_channel(message)
             if not target_vc:
