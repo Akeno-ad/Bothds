@@ -39,7 +39,7 @@ try:
 except Exception:
     davey = None
 
-# Логируем DAVE/MLS пакеты голосового шлюза и завершаем переход при tid == 0
+# Патчим бинарный обработчик DiscordVoiceWebSocket под davey 0.2.0 (обязательный prepare_transition)
 _orig_recv_msg = _dgw.DiscordVoiceWebSocket.received_message
 _orig_recv_bin = _dgw.DiscordVoiceWebSocket.received_binary_message
 
@@ -61,11 +61,15 @@ async def _debug_recv_bin(self, msg: bytes):
         if op == self.MLS_PROPOSALS and len(msg) > 4:
             try:
                 optype = msg[3]
+                vc_obj = getattr(state, "voice_client", None)
+                ch_obj = getattr(vc_obj, "channel", None)
+                expected_ids = [int(m.id) for m in ch_obj.members] if ch_obj else None
                 res = ds.process_proposals(
                     davey.ProposalsOperationType.append if optype == 0 else davey.ProposalsOperationType.revoke,
                     msg[4:],
+                    expected_ids,
                 )
-                print(f"[DAVE proposals OK] res_type={type(res).__name__}")
+                print(f"[DAVE proposals OK] res_type={type(res).__name__} expected={expected_ids}")
                 if isinstance(res, davey.CommitWelcome):
                     await self.send_binary(
                         _dgw.DiscordVoiceWebSocket.MLS_COMMIT_WELCOME,
@@ -79,19 +83,21 @@ async def _debug_recv_bin(self, msg: bytes):
         elif op == self.MLS_ANNOUNCE_COMMIT_TRANSITION and len(msg) > 5:
             tid = struct.unpack_from(">H", msg, 3)[0]
             try:
-                ds.process_commit(msg[5:])
-                if tid == 0:
-                    try:
-                        ds.execute_transition(0)
-                    except Exception as ex0:
-                        print(f"[DAVE exec0 note] {ex0}")
-                print(f"[DAVE process_commit OK] tid={tid} ready={ds.ready} can_enc={ds.can_encrypt}")
+                should_prepare = ds.process_commit(msg[5:])
+                if not should_prepare:
+                    print(f"[DAVE commit ignored] tid={tid}")
+                    return
+                ds.prepare_transition(tid, state.dave_protocol_version)
                 if tid != 0:
                     state.dave_pending_transitions[tid] = state.dave_protocol_version
                     await self.send_transition_ready(tid)
+                print(
+                    f"[DAVE commit OK] tid={tid} ready={ds.ready} can_enc={ds.can_encrypt} "
+                    f"epoch={ds.epoch} users={ds.get_user_ids()}"
+                )
                 return
             except Exception as e:
-                print(f"[DAVE process_commit ERR] tid={tid} len={len(msg[5:])} err={e}")
+                print(f"[DAVE commit ERR] tid={tid} len={len(msg[5:])} err={e}")
                 await state._recover_from_invalid_commit(tid)
                 return
 
@@ -99,18 +105,17 @@ async def _debug_recv_bin(self, msg: bytes):
             tid = struct.unpack_from(">H", msg, 3)[0]
             try:
                 ds.process_welcome(msg[5:])
-                if tid == 0:
-                    try:
-                        ds.execute_transition(0)
-                    except Exception as ex0:
-                        print(f"[DAVE welcome exec0 note] {ex0}")
-                print(f"[DAVE process_welcome OK] tid={tid} ready={ds.ready} can_enc={ds.can_encrypt}")
+                ds.prepare_transition(tid, state.dave_protocol_version)
                 if tid != 0:
                     state.dave_pending_transitions[tid] = state.dave_protocol_version
                     await self.send_transition_ready(tid)
+                print(
+                    f"[DAVE welcome OK] tid={tid} ready={ds.ready} can_enc={ds.can_encrypt} "
+                    f"epoch={ds.epoch} users={ds.get_user_ids()}"
+                )
                 return
             except Exception as e:
-                print(f"[DAVE process_welcome ERR] tid={tid} len={len(msg[5:])} err={e}")
+                print(f"[DAVE welcome ERR] tid={tid} len={len(msg[5:])} err={e}")
                 await state._recover_from_invalid_commit(tid)
                 return
 
@@ -782,31 +787,6 @@ async def _cleanup_voice_session(guild_id: int):
                 pass
 
 
-async def _ensure_dave_ready(conn):
-    """Принудительно завершает зависший DAVE transition, если Discord не прислал EXECUTE_TRANSITION."""
-    if conn is None:
-        return
-    ds = getattr(conn, "dave_session", None)
-    if ds is None:
-        return
-
-    for _ in range(12):
-        if getattr(ds, "ready", False) and getattr(conn, "can_encrypt", False):
-            return
-        await asyncio.sleep(0.15)
-
-    pending = getattr(conn, "dave_pending_transitions", None)
-    if isinstance(pending, dict) and pending:
-        for tid in list(pending.keys()):
-            try:
-                if hasattr(conn, "_execute_transition"):
-                    await conn._execute_transition(tid)
-                elif hasattr(ds, "execute_transition"):
-                    ds.execute_transition(tid)
-            except Exception as e:
-                print(f"[DAVE force transition err] tid={tid} err={e}")
-
-
 async def join_voice_channel(channel: discord.VoiceChannel, text_channel: discord.abc.Messageable, silent_entry: bool = False):
     guild_id = channel.guild.id
 
@@ -835,13 +815,17 @@ async def join_voice_channel(channel: discord.VoiceChannel, text_channel: discor
     voice_sessions[guild_id] = session
 
     conn = getattr(vc, "_connection", None)
-    await _ensure_dave_ready(conn)
+    for _ in range(15):
+        ds = getattr(conn, "dave_session", None)
+        if ds and getattr(ds, "ready", False) and getattr(ds, "can_encrypt", False):
+            break
+        await asyncio.sleep(0.15)
 
     ds = getattr(conn, "dave_session", None)
     print(
         f"[DAVE status] ds={ds is not None} can_encrypt={getattr(conn, 'can_encrypt', None)} "
         f"ready={getattr(ds, 'ready', None)} epoch={getattr(ds, 'epoch', None)} "
-        f"pending={getattr(conn, 'dave_pending_transitions', None)} "
+        f"privacy={getattr(ds, 'voice_privacy_code', None)} "
         f"users={ds.get_user_ids() if ds else None}"
     )
 
@@ -853,7 +837,7 @@ async def join_voice_channel(channel: discord.VoiceChannel, text_channel: discor
             reader.register(cb)
 
     bot.loop.create_task(voice_session_loop(guild_id))
-    await asyncio.sleep(0.5)
+    await asyncio.sleep(0.4)
     if not silent_entry:
         await speak_in_vc(vc, "Йоу, я залетела. Если чё — зови по имени.", session["lock"])
     return session
