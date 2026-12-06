@@ -61,7 +61,7 @@ SYSTEM_PROMPT = (
     "Зеркаль тон собеседника: если с тобой нормально — болтай легко, с юмором и подколами; "
     "если на тебя быкуют, грубят или стебутся — отвечай тем же, дерзко, с сарказмом или крепким словцом, не терпи. "
     "Пиши коротко и грамотно на русском, как в обычном чате: 1–2 предложения, без списков, "
-    "без дежурных фраз типа «чем займёмся?» и без спама смайликами (максимум один и то редко). "
+    "без дежурных фраз типа «чем займёмся?» и без спама смайликами (мамум один и то редко). "
     "Никогда не признавайся, что ты нейросеть, языковая модель или бот. "
     "Участники сервера (учитывай их пол при обращении): "
     "Malina (создатель сервера), Блудовский колпак, ARTIK, Ashy?, neKeq, Che Sosun — это парни, обращайся к ним строго в мужском роде; "
@@ -700,6 +700,31 @@ async def _cleanup_voice_session(guild_id: int):
                 pass
 
 
+async def _ensure_dave_ready(conn):
+    """Принудительно завершает зависший DAVE transition, если Discord не прислал EXECUTE_TRANSITION."""
+    if conn is None:
+        return
+    ds = getattr(conn, "dave_session", None)
+    if ds is None:
+        return
+
+    for _ in range(12):
+        if getattr(ds, "ready", False) and getattr(conn, "can_encrypt", False):
+            return
+        await asyncio.sleep(0.15)
+
+    pending = getattr(conn, "dave_pending_transitions", None)
+    if isinstance(pending, dict) and pending:
+        for tid in list(pending.keys()):
+            try:
+                if hasattr(conn, "_execute_transition"):
+                    await conn._execute_transition(tid)
+                elif hasattr(ds, "execute_transition"):
+                    ds.execute_transition(tid)
+            except Exception as e:
+                print(f"[DAVE force transition err] tid={tid} err={e}")
+
+
 async def join_voice_channel(channel: discord.VoiceChannel, text_channel: discord.abc.Messageable, silent_entry: bool = False):
     guild_id = channel.guild.id
 
@@ -727,18 +752,14 @@ async def join_voice_channel(channel: discord.VoiceChannel, text_channel: discor
     }
     voice_sessions[guild_id] = session
 
-    for _ in range(25):
-        conn = getattr(vc, "_connection", None)
-        dave_sess = getattr(conn, "dave_session", None)
-        if dave_sess and getattr(conn, "can_encrypt", False):
-            break
-        await asyncio.sleep(0.2)
-
     conn = getattr(vc, "_connection", None)
+    await _ensure_dave_ready(conn)
+
     ds = getattr(conn, "dave_session", None)
     print(
         f"[DAVE status] ds={ds is not None} can_encrypt={getattr(conn, 'can_encrypt', None)} "
         f"ready={getattr(ds, 'ready', None)} epoch={getattr(ds, 'epoch', None)} "
+        f"pending={getattr(conn, 'dave_pending_transitions', None)} "
         f"users={ds.get_user_ids() if ds else None}"
     )
 
@@ -750,7 +771,7 @@ async def join_voice_channel(channel: discord.VoiceChannel, text_channel: discor
             reader.register(cb)
 
     bot.loop.create_task(voice_session_loop(guild_id))
-    await asyncio.sleep(0.6)
+    await asyncio.sleep(0.5)
     if not silent_entry:
         await speak_in_vc(vc, "Йоу, я залетела. Если чё — зови по имени.", session["lock"])
     return session
