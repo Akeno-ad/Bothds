@@ -246,7 +246,7 @@ last_quiet_poke_date = None
 memory_lock = threading.Lock()
 
 # --- МУЗЫКА (SPOTIFY + SOUNDCLOUD + AUDIUS БЕЗ DRM) ---
-music_queues = {}  # guild_id -> list[dict]
+music_queues = {}   # guild_id -> list[dict]
 music_current = {}  # guild_id -> dict | None
 
 YDL_FLAT_OPTS = {
@@ -256,13 +256,12 @@ YDL_FLAT_OPTS = {
     "ignoreerrors": True,
 }
 
-YDL_DOWNLOAD_OPTS = {
+YDL_SINGLE_DOWNLOAD_OPTS = {
     "format": "bestaudio[protocol^=http]/bestaudio/best",
     "quiet": True,
     "no_warnings": True,
     "noplaylist": True,
-    "ignoreerrors": True,
-    "outtmpl": os.path.join(tempfile.gettempdir(), "yumi_track_%(id)s.%(ext)s"),
+    "ignoreerrors": False,
 }
 
 FFMPEG_FILE_OPTS = {
@@ -341,8 +340,8 @@ def _ydl_extract_sync(target: str, opts: dict):
         return ydl.extract_info(target, download=False)
 
 
-def _ydl_download_sync(target: str) -> str:
-    opts = dict(YDL_DOWNLOAD_OPTS)
+def _ydl_download_single_sync(target: str) -> str:
+    opts = dict(YDL_SINGLE_DOWNLOAD_OPTS)
     opts["outtmpl"] = os.path.join(tempfile.gettempdir(), f"yumi_dl_{uuid.uuid4().hex}.%(ext)s")
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(target, download=True)
@@ -380,10 +379,13 @@ async def _try_sc_download_candidates(search_query: str) -> str:
         if not url:
             continue
         try:
-            dl_path = await loop.run_in_executor(None, _ydl_download_sync, url)
+            dl_path = await loop.run_in_executor(None, _ydl_download_single_sync, url)
             if dl_path:
                 return dl_path
-        except Exception:
+        except Exception as e:
+            err_s = str(e)
+            if "DRM protected" not in err_s:
+                print(f"[SC candidate skip] {url}: {err_s[:100]}")
             continue
 
     return ""
@@ -392,7 +394,7 @@ async def _try_sc_download_candidates(search_query: str) -> str:
 def _simplify_track_title(title: str) -> str:
     t = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", title)
     t = re.sub(
-        r"\b(super\s*slowed|slowed|sped\s*up|reverb|remix|edit|instrumental|best\s*part)\b",
+        r"\b(super\s*slowed|extremly\s*slowed|ultra\s*slowed|slowed|sped\s*up|reverb|remix|edit|instrumental|best\s*part|funk|phonk)\b",
         " ",
         t,
         flags=re.IGNORECASE,
@@ -401,9 +403,11 @@ def _simplify_track_title(title: str) -> str:
     return re.sub(r"\s+", " ", t).strip(" -")
 
 
-async def _download_audius_fallback(search_text: str) -> str:
-    if not search_text:
+async def _download_audius_fallback(queries: list) -> str:
+    clean_queries = [q.strip() for q in queries if q and q.strip()]
+    if not clean_queries:
         return ""
+
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get("https://api.audius.co", timeout=aiohttp.ClientTimeout(total=8)) as h_resp:
@@ -412,30 +416,31 @@ async def _download_audius_fallback(search_text: str) -> str:
             if not hosts:
                 hosts = ["https://discoveryprovider.audius.co"]
 
-            for host in hosts[:3]:
-                search_url = f"{host.rstrip('/')}/v1/tracks/search"
-                async with session.get(
-                    search_url,
-                    params={"query": search_text, "app_name": "YumiBot"},
-                    timeout=aiohttp.ClientTimeout(total=10),
-                ) as s_resp:
-                    if s_resp.status != 200:
-                        continue
-                    s_json = await s_resp.json(content_type=None)
-                items = s_json.get("data") or []
-                for tr in items[:3]:
-                    tid = tr.get("id")
-                    if not tid:
-                        continue
-                    stream_url = f"{host.rstrip('/')}/v1/tracks/{tid}/stream?app_name=YumiBot"
-                    tmp_path = os.path.join(tempfile.gettempdir(), f"yumi_aud_{uuid.uuid4().hex}.mp3")
-                    async with session.get(stream_url, timeout=aiohttp.ClientTimeout(total=20)) as dl_resp:
-                        if dl_resp.status == 200:
-                            content = await dl_resp.read()
-                            if len(content) > 4096:
-                                with open(tmp_path, "wb") as f:
-                                    f.write(content)
-                                return tmp_path
+            for q_text in clean_queries:
+                for host in hosts[:2]:
+                    search_url = f"{host.rstrip('/')}/v1/tracks/search"
+                    async with session.get(
+                        search_url,
+                        params={"query": q_text, "app_name": "YumiBot"},
+                        timeout=aiohttp.ClientTimeout(total=8),
+                    ) as s_resp:
+                        if s_resp.status != 200:
+                            continue
+                        s_json = await s_resp.json(content_type=None)
+                    items = s_json.get("data") or []
+                    for tr in items[:3]:
+                        tid = tr.get("id")
+                        if not tid:
+                            continue
+                        stream_url = f"{host.rstrip('/')}/v1/tracks/{tid}/stream?app_name=YumiBot"
+                        tmp_path = os.path.join(tempfile.gettempdir(), f"yumi_aud_{uuid.uuid4().hex}.mp3")
+                        async with session.get(stream_url, timeout=aiohttp.ClientTimeout(total=15)) as dl_resp:
+                            if dl_resp.status == 200:
+                                content = await dl_resp.read()
+                                if len(content) > 4096:
+                                    with open(tmp_path, "wb") as f:
+                                        f.write(content)
+                                    return tmp_path
     except Exception as e:
         print(f"[Audius fallback error] {e}")
     return ""
@@ -492,11 +497,13 @@ async def prepare_audio_file(track: dict) -> str:
     if track.get("query", "").startswith("http"):
         loop = asyncio.get_running_loop()
         try:
-            dl_path = await loop.run_in_executor(None, _ydl_download_sync, track["query"])
+            dl_path = await loop.run_in_executor(None, _ydl_download_single_sync, track["query"])
             if dl_path:
                 return dl_path
         except Exception as e:
-            print(f"[SC direct dl error] {track.get('title')}: {e}")
+            err_s = str(e)
+            if "DRM protected" not in err_s:
+                print(f"[SC direct dl error] {track.get('title')}: {err_s[:100]}")
 
     base_name = (track.get("search_text") or track.get("title") or "").strip()
     if not base_name:
@@ -512,7 +519,7 @@ async def prepare_audio_file(track: dict) -> str:
         if dl_path:
             return dl_path
 
-    aud_path = await _download_audius_fallback(simple_name or base_name)
+    aud_path = await _download_audius_fallback([base_name, simple_name])
     if aud_path:
         track["source"] = "Audius"
         return aud_path
