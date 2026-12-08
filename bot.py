@@ -353,7 +353,7 @@ def _ydl_download_single_sync(target: str) -> str:
             if not entry:
                 continue
             path = ydl.prepare_filename(entry)
-            if os.path.exists(path) and os.path.getsize(path) > 300_000:
+            if os.path.exists(path) and os.path.getsize(path) > 1_500_000:
                 return path
     return ""
 
