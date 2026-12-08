@@ -257,16 +257,17 @@ YDL_FLAT_OPTS = {
 }
 
 YDL_STREAM_OPTS = {
-    "format": "bestaudio/best",
+    "format": "bestaudio[protocol^=http]/bestaudio/best",
     "quiet": True,
     "no_warnings": True,
     "noplaylist": True,
+    "ignoreerrors": True,
 }
 
 FFMPEG_MUSIC_OPTS = {
     "executable": FFMPEG_BIN,
-    "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
-    "options": "-vn",
+    "before_options": "-nostdin -reconnect 1 -reconnect_delay_max 5",
+    "options": "-vn -loglevel error",
 }
 
 SPOTIFY_RE = re.compile(
@@ -322,14 +323,14 @@ async def parse_spotify_tracks(url: str) -> list:
         artists = ", ".join(a["name"] for a in entity.get("artists", []) if "name" in a)
         full_name = f"{artists} - {title}".strip(" -")
         if full_name:
-            tracks.append({"title": full_name, "query": f"scsearch1:{full_name}", "source": "Spotify"})
+            tracks.append({"title": full_name, "query": f"scsearch3:{full_name}", "source": "Spotify"})
     else:
         for item in entity.get("trackList", []):
             title = item.get("title")
             artist = item.get("subtitle", "")
             full_name = f"{artist} - {title}".strip(" -")
             if full_name:
-                tracks.append({"title": full_name, "query": f"scsearch1:{full_name}", "source": "Spotify"})
+                tracks.append({"title": full_name, "query": f"scsearch3:{full_name}", "source": "Spotify"})
 
     return tracks
 
@@ -354,7 +355,7 @@ async def extract_music_tracks(raw_query: str) -> list:
     elif query.startswith(("http://", "https://")):
         return []
     else:
-        target = f"scsearch1:{query}"
+        target = f"scsearch3:{query}"
         source_label = "SoundCloud"
 
     loop = asyncio.get_running_loop()
@@ -390,9 +391,14 @@ async def resolve_sc_stream_url(track: dict) -> str:
         info = await loop.run_in_executor(None, _ydl_extract_sync, track["query"], YDL_STREAM_OPTS)
         if not info:
             return ""
-        if "entries" in info and info["entries"]:
-            info = info["entries"][0]
-        return (info.get("url") or "") if info else ""
+        candidates = info["entries"] if "entries" in info and info["entries"] else [info]
+        for cand in candidates:
+            if not cand:
+                continue
+            stream_url = cand.get("url") or ""
+            if stream_url.startswith(("http://", "https://")):
+                return stream_url
+        return ""
     except Exception as e:
         print(f"[Stream resolve error] {track.get('title')}: {e}")
         return ""
@@ -409,6 +415,10 @@ async def play_next_music(guild_id: int, text_channel: discord.abc.Messageable):
     queue = music_queues.get(guild_id, [])
     if not queue:
         music_current[guild_id] = None
+        try:
+            await text_channel.send("Плейлист/очередь закончились.")
+        except Exception:
+            pass
         return
 
     track = queue.pop(0)
@@ -416,17 +426,18 @@ async def play_next_music(guild_id: int, text_channel: discord.abc.Messageable):
     stream_url = await resolve_sc_stream_url(track)
 
     if not stream_url:
-        try:
-            await text_channel.send(f"Не смогла вытянуть поток для **{track['title']}**, скипаю дальше.")
-        except Exception:
-            pass
+        print(f"[Music skip] Не удалось вытянуть поток: {track['title']}")
         return await play_next_music(guild_id, text_channel)
 
     if not vc.is_connected():
         music_current[guild_id] = None
         return
 
-    source = discord.FFmpegPCMAudio(stream_url, **FFMPEG_MUSIC_OPTS)
+    try:
+        source = discord.FFmpegPCMAudio(stream_url, **FFMPEG_MUSIC_OPTS)
+    except Exception as e:
+        print(f"[FFmpeg init error] {track['title']}: {e}")
+        return await play_next_music(guild_id, text_channel)
 
     def _after_track(err):
         if err:
