@@ -245,7 +245,7 @@ last_quiet_poke_date = None
 
 memory_lock = threading.Lock()
 
-# --- МУЗЫКА (ТОЛЬКО SPOTIFY + SOUNDCLOUD) ---
+# --- МУЗЫКА (SPOTIFY + SOUNDCLOUD + AUDIUS БЕЗ DRM) ---
 music_queues = {}  # guild_id -> list[dict]
 music_current = {}  # guild_id -> dict | None
 
@@ -256,17 +256,18 @@ YDL_FLAT_OPTS = {
     "ignoreerrors": True,
 }
 
-YDL_STREAM_OPTS = {
+YDL_DOWNLOAD_OPTS = {
     "format": "bestaudio[protocol^=http]/bestaudio/best",
     "quiet": True,
     "no_warnings": True,
     "noplaylist": True,
     "ignoreerrors": True,
+    "outtmpl": os.path.join(tempfile.gettempdir(), "yumi_track_%(id)s.%(ext)s"),
 }
 
-FFMPEG_MUSIC_OPTS = {
+FFMPEG_FILE_OPTS = {
     "executable": FFMPEG_BIN,
-    "before_options": "-nostdin -reconnect 1 -reconnect_delay_max 5",
+    "before_options": "-nostdin",
     "options": "-vn -loglevel error",
 }
 
@@ -323,14 +324,14 @@ async def parse_spotify_tracks(url: str) -> list:
         artists = ", ".join(a["name"] for a in entity.get("artists", []) if "name" in a)
         full_name = f"{artists} - {title}".strip(" -")
         if full_name:
-            tracks.append({"title": full_name, "query": f"scsearch3:{full_name}", "source": "Spotify"})
+            tracks.append({"title": full_name, "query": f"scsearch6:{full_name}", "search_text": full_name, "source": "Spotify"})
     else:
         for item in entity.get("trackList", []):
             title = item.get("title")
             artist = item.get("subtitle", "")
             full_name = f"{artist} - {title}".strip(" -")
             if full_name:
-                tracks.append({"title": full_name, "query": f"scsearch3:{full_name}", "source": "Spotify"})
+                tracks.append({"title": full_name, "query": f"scsearch6:{full_name}", "search_text": full_name, "source": "Spotify"})
 
     return tracks
 
@@ -338,6 +339,106 @@ async def parse_spotify_tracks(url: str) -> list:
 def _ydl_extract_sync(target: str, opts: dict):
     with yt_dlp.YoutubeDL(opts) as ydl:
         return ydl.extract_info(target, download=False)
+
+
+def _ydl_download_sync(target: str) -> str:
+    opts = dict(YDL_DOWNLOAD_OPTS)
+    opts["outtmpl"] = os.path.join(tempfile.gettempdir(), f"yumi_dl_{uuid.uuid4().hex}.%(ext)s")
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(target, download=True)
+        if not info:
+            return ""
+        if "entries" in info and info["entries"]:
+            for entry in info["entries"]:
+                if entry:
+                    path = ydl.prepare_filename(entry)
+                    if os.path.exists(path) and os.path.getsize(path) > 1024:
+                        return path
+            return ""
+        path = ydl.prepare_filename(info)
+        if os.path.exists(path) and os.path.getsize(path) > 1024:
+            return path
+    return ""
+
+
+async def _try_sc_download_candidates(search_query: str) -> str:
+    loop = asyncio.get_running_loop()
+    try:
+        info = await loop.run_in_executor(None, _ydl_extract_sync, search_query, YDL_FLAT_OPTS)
+    except Exception as e:
+        print(f"[SC search error] {search_query}: {e}")
+        return ""
+
+    if not info:
+        return ""
+
+    entries = info.get("entries") if isinstance(info, dict) and "entries" in info else [info]
+    for entry in (entries or [])[:6]:
+        if not isinstance(entry, dict):
+            continue
+        url = entry.get("url") or entry.get("webpage_url")
+        if not url:
+            continue
+        try:
+            dl_path = await loop.run_in_executor(None, _ydl_download_sync, url)
+            if dl_path:
+                return dl_path
+        except Exception:
+            continue
+
+    return ""
+
+
+def _simplify_track_title(title: str) -> str:
+    t = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", title)
+    t = re.sub(
+        r"\b(super\s*slowed|slowed|sped\s*up|reverb|remix|edit|instrumental|best\s*part)\b",
+        " ",
+        t,
+        flags=re.IGNORECASE,
+    )
+    t = re.sub(r"\s*[-–—]+\s*", " - ", t)
+    return re.sub(r"\s+", " ", t).strip(" -")
+
+
+async def _download_audius_fallback(search_text: str) -> str:
+    if not search_text:
+        return ""
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get("https://api.audius.co", timeout=aiohttp.ClientTimeout(total=8)) as h_resp:
+                hosts_data = await h_resp.json(content_type=None)
+            hosts = hosts_data.get("data") if isinstance(hosts_data, dict) else []
+            if not hosts:
+                hosts = ["https://discoveryprovider.audius.co"]
+
+            for host in hosts[:3]:
+                search_url = f"{host.rstrip('/')}/v1/tracks/search"
+                async with session.get(
+                    search_url,
+                    params={"query": search_text, "app_name": "YumiBot"},
+                    timeout=aiohttp.ClientTimeout(total=10),
+                ) as s_resp:
+                    if s_resp.status != 200:
+                        continue
+                    s_json = await s_resp.json(content_type=None)
+                items = s_json.get("data") or []
+                for tr in items[:3]:
+                    tid = tr.get("id")
+                    if not tid:
+                        continue
+                    stream_url = f"{host.rstrip('/')}/v1/tracks/{tid}/stream?app_name=YumiBot"
+                    tmp_path = os.path.join(tempfile.gettempdir(), f"yumi_aud_{uuid.uuid4().hex}.mp3")
+                    async with session.get(stream_url, timeout=aiohttp.ClientTimeout(total=20)) as dl_resp:
+                        if dl_resp.status == 200:
+                            content = await dl_resp.read()
+                            if len(content) > 4096:
+                                with open(tmp_path, "wb") as f:
+                                    f.write(content)
+                                return tmp_path
+    except Exception as e:
+        print(f"[Audius fallback error] {e}")
+    return ""
 
 
 async def extract_music_tracks(raw_query: str) -> list:
@@ -352,11 +453,13 @@ async def extract_music_tracks(raw_query: str) -> list:
     if sc_match:
         target = sc_match.group(0).rstrip(">")
         source_label = "SoundCloud"
+        search_txt = ""
     elif query.startswith(("http://", "https://")):
         return []
     else:
-        target = f"scsearch3:{query}"
+        target = f"scsearch6:{query}"
         source_label = "SoundCloud"
+        search_txt = query
 
     loop = asyncio.get_running_loop()
     try:
@@ -376,32 +479,53 @@ async def extract_music_tracks(raw_query: str) -> list:
             url = entry.get("url") or entry.get("webpage_url")
             title = entry.get("title") or "Без названия"
             if url:
-                tracks.append({"title": title, "query": url, "source": source_label})
+                tracks.append({"title": title, "query": url, "search_text": title, "source": source_label})
     else:
         url = info.get("webpage_url") or info.get("url") or target
         title = info.get("title") or query
-        tracks.append({"title": title, "query": url, "source": source_label})
+        tracks.append({"title": title, "query": url, "search_text": search_txt or title, "source": source_label})
 
     return tracks
 
 
-async def resolve_sc_stream_url(track: dict) -> str:
-    loop = asyncio.get_running_loop()
-    try:
-        info = await loop.run_in_executor(None, _ydl_extract_sync, track["query"], YDL_STREAM_OPTS)
-        if not info:
-            return ""
-        candidates = info["entries"] if "entries" in info and info["entries"] else [info]
-        for cand in candidates:
-            if not cand:
-                continue
-            stream_url = cand.get("url") or ""
-            if stream_url.startswith(("http://", "https://")):
-                return stream_url
+async def prepare_audio_file(track: dict) -> str:
+    if track.get("query", "").startswith("http"):
+        loop = asyncio.get_running_loop()
+        try:
+            dl_path = await loop.run_in_executor(None, _ydl_download_sync, track["query"])
+            if dl_path:
+                return dl_path
+        except Exception as e:
+            print(f"[SC direct dl error] {track.get('title')}: {e}")
+
+    base_name = (track.get("search_text") or track.get("title") or "").strip()
+    if not base_name:
         return ""
-    except Exception as e:
-        print(f"[Stream resolve error] {track.get('title')}: {e}")
-        return ""
+
+    dl_path = await _try_sc_download_candidates(f"scsearch6:{base_name}")
+    if dl_path:
+        return dl_path
+
+    simple_name = _simplify_track_title(base_name)
+    if simple_name and simple_name.lower() != base_name.lower():
+        dl_path = await _try_sc_download_candidates(f"scsearch6:{simple_name}")
+        if dl_path:
+            return dl_path
+
+    aud_path = await _download_audius_fallback(simple_name or base_name)
+    if aud_path:
+        track["source"] = "Audius"
+        return aud_path
+
+    return ""
+
+
+def _safe_remove_file(path: str):
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except Exception:
+            pass
 
 
 async def play_next_music(guild_id: int, text_channel: discord.abc.Messageable):
@@ -416,30 +540,33 @@ async def play_next_music(guild_id: int, text_channel: discord.abc.Messageable):
     if not queue:
         music_current[guild_id] = None
         try:
-            await text_channel.send("Плейлист/очередь закончились.")
+            await text_channel.send("Очередь закончилась.")
         except Exception:
             pass
         return
 
     track = queue.pop(0)
     music_current[guild_id] = track
-    stream_url = await resolve_sc_stream_url(track)
+    audio_path = await prepare_audio_file(track)
 
-    if not stream_url:
-        print(f"[Music skip] Не удалось вытянуть поток: {track['title']}")
+    if not audio_path:
+        print(f"[Music skip] Не удалось скачать без DRM: {track['title']}")
         return await play_next_music(guild_id, text_channel)
 
     if not vc.is_connected():
+        _safe_remove_file(audio_path)
         music_current[guild_id] = None
         return
 
     try:
-        source = discord.FFmpegPCMAudio(stream_url, **FFMPEG_MUSIC_OPTS)
+        source = discord.FFmpegPCMAudio(audio_path, **FFMPEG_FILE_OPTS)
     except Exception as e:
         print(f"[FFmpeg init error] {track['title']}: {e}")
+        _safe_remove_file(audio_path)
         return await play_next_music(guild_id, text_channel)
 
     def _after_track(err):
+        _safe_remove_file(audio_path)
         if err:
             print(f"[Music player error] {err}")
         asyncio.run_coroutine_threadsafe(play_next_music(guild_id, text_channel), bot.loop)
@@ -610,7 +737,6 @@ def ask_llm(
                 )
                 if reply_text:
                     break
-                # Пустой ответ: пробуем следующий ключ или повторяем
                 if len(OPENROUTER_KEYS) > 1:
                     _get_next_openrouter_key(advance=True)
                 time.sleep(0.8)
@@ -1389,7 +1515,6 @@ async def on_message(message: discord.Message):
     content_lower = (message.content or "").lower()
 
     if is_dm or is_mentioned or "юми" in content_lower:
-        # Управление музыкой (Spotify / SoundCloud / плейлисты / очередь / скип / стоп)
         if any(w in content_lower for w in ("скип", "дальше", "следующ")):
             target_vc = _get_author_voice_channel(message)
             gid = target_vc.guild.id if target_vc else (message.guild.id if message.guild else None)
