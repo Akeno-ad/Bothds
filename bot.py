@@ -257,7 +257,7 @@ YDL_FLAT_OPTS = {
 }
 
 YDL_SINGLE_DOWNLOAD_OPTS = {
-    "format": "bestaudio[protocol^=http]/bestaudio/best",
+    "format": "bestaudio[format_id!*=preview][protocol^=http]/bestaudio[protocol^=http]/bestaudio/best",
     "quiet": True,
     "no_warnings": True,
     "noplaylist": True,
@@ -343,7 +343,6 @@ def _ydl_extract_sync(target: str, opts: dict):
 def _ydl_download_single_sync(target: str) -> str:
     opts = dict(YDL_SINGLE_DOWNLOAD_OPTS)
     opts["outtmpl"] = os.path.join(tempfile.gettempdir(), f"yumi_dl_{uuid.uuid4().hex}.%(ext)s")
-    opts["format"] = "bestaudio[format_id!*=preview][protocol^=http]/bestaudio[protocol^=http]/bestaudio/best"
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(target, download=True)
         if not info:
@@ -358,7 +357,7 @@ def _ydl_download_single_sync(target: str) -> str:
     return ""
 
 
-async def _try_sc_download_candidates(search_query: str) -> str:
+async def _try_sc_download_candidates(search_query: str, raw_hint: str = "") -> str:
     loop = asyncio.get_running_loop()
     try:
         info = await loop.run_in_executor(None, _ydl_extract_sync, search_query, YDL_FLAT_OPTS)
@@ -369,10 +368,31 @@ async def _try_sc_download_candidates(search_query: str) -> str:
     if not info:
         return ""
 
-    entries = info.get("entries") if isinstance(info, dict) and "entries" in info else [info]
-    for entry in (entries or [])[:6]:
-        if not isinstance(entry, dict):
-            continue
+    entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)][:8]
+    if not entries:
+        return ""
+
+    hint_source = f"{search_query} {raw_hint}".lower()
+    hint_source = re.sub(r"^scsearch\d+:", "", hint_source)
+    words = [
+        w for w in re.findall(r"[a-zа-яё0-9]{3,}", hint_source)
+        if w not in ("remaster", "remastered", "slowed", "super", "reverb", "live", "edit", "remix", "holiday")
+    ]
+
+    def _matches_hint(entry: dict) -> bool:
+        if not words:
+            return True
+        haystack = " ".join([
+            str(entry.get("title") or ""),
+            str(entry.get("uploader") or ""),
+            str(entry.get("url") or ""),
+            str(entry.get("webpage_url") or ""),
+        ]).lower()
+        return any(w in haystack for w in words)
+
+    ordered = sorted(entries, key=lambda e: 0 if _matches_hint(e) else 1)
+
+    for entry in ordered:
         url = entry.get("url") or entry.get("webpage_url")
         if not url:
             continue
@@ -381,28 +401,6 @@ async def _try_sc_download_candidates(search_query: str) -> str:
             if dl_path:
                 size_mb = os.path.getsize(dl_path) / (1024 * 1024)
                 print(f"[SC downloaded] {entry.get('title') or url} ({size_mb:.2f} MB)")
-                return dl_path
-        except Exception as e:
-            err_s = str(e)
-            if "DRM protected" not in err_s:
-                print(f"[SC candidate skip] {url}: {err_s[:100]}")
-            continue
-
-    return ""
-
-    if not info:
-        return ""
-
-    entries = info.get("entries") if isinstance(info, dict) and "entries" in info else [info]
-    for entry in (entries or [])[:6]:
-        if not isinstance(entry, dict):
-            continue
-        url = entry.get("url") or entry.get("webpage_url")
-        if not url:
-            continue
-        try:
-            dl_path = await loop.run_in_executor(None, _ydl_download_single_sync, url)
-            if dl_path:
                 return dl_path
         except Exception as e:
             err_s = str(e)
@@ -498,7 +496,6 @@ async def extract_music_tracks(raw_query: str) -> list:
     if not info:
         return []
 
-    # Если это был поиск по названию — берём только 1 трек (а кандидатов при DRM переберёт prepare_audio_file)
     if is_text_search:
         entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)]
         first = entries[0] if entries else info
@@ -538,13 +535,13 @@ async def prepare_audio_file(track: dict) -> str:
     if not base_name:
         return ""
 
-    dl_path = await _try_sc_download_candidates(f"scsearch6:{base_name}")
+    dl_path = await _try_sc_download_candidates(f"scsearch6:{base_name}", base_name)
     if dl_path:
         return dl_path
 
     simple_name = _simplify_track_title(base_name)
     if simple_name and simple_name.lower() != base_name.lower():
-        dl_path = await _try_sc_download_candidates(f"scsearch6:{simple_name}")
+        dl_path = await _try_sc_download_candidates(f"scsearch6:{simple_name}", base_name)
         if dl_path:
             return dl_path
 
