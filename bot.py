@@ -381,23 +381,25 @@ async def _try_sc_download_candidates(search_query: str, raw_hint: str = "") -> 
 
     norm_hint = _normalize_search_text(f"{search_query} {raw_hint}").lower()
     norm_hint = re.sub(r"^scsearch\d+:", "", norm_hint)
-    stop_words = {"remaster", "remastered", "slowed", "super", "ultra", "reverb", "live", "edit", "remix", "holiday"}
+    stop_words = {"remaster", "remastered", "slowed", "super", "ultra", "reverb", "live", "edit", "remix", "cover"}
     words = [w for w in re.findall(r"[a-zа-яё0-9]{3,}", norm_hint) if w not in stop_words]
     artist_word = words[0] if words else ""
 
-    def _score_entry(entry: dict) -> tuple:
-        title_l = str(entry.get("title") or "").lower()
-        up_l = str(entry.get("uploader") or "").lower()
-        url_l = str(entry.get("url") or entry.get("webpage_url") or "").lower()
-        blob = f"{title_l} {up_l} {url_l}"
-        has_artist = 0 if (artist_word and artist_word in blob) else 1
-        word_hits = sum(1 for w in words if w in blob)
-        # Меньше кортеж = выше приоритет
-        return (has_artist, -word_hits)
+    def _is_relevant(entry: dict) -> bool:
+        if not artist_word:
+            return True
+        blob = " ".join([
+            str(entry.get("title") or ""),
+            str(entry.get("uploader") or ""),
+            str(entry.get("url") or ""),
+            str(entry.get("webpage_url") or ""),
+        ]).lower()
+        return artist_word in blob
 
-    ordered = sorted(entries, key=_score_entry)
+    # Берём только кандидатов, где реально упоминается артист
+    relevant_entries = [e for e in entries if _is_relevant(e)]
 
-    for entry in ordered:
+    for entry in relevant_entries:
         url = entry.get("url") or entry.get("webpage_url")
         if not url:
             continue
