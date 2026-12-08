@@ -343,20 +343,18 @@ def _ydl_extract_sync(target: str, opts: dict):
 def _ydl_download_single_sync(target: str) -> str:
     opts = dict(YDL_SINGLE_DOWNLOAD_OPTS)
     opts["outtmpl"] = os.path.join(tempfile.gettempdir(), f"yumi_dl_{uuid.uuid4().hex}.%(ext)s")
+    opts["format"] = "bestaudio[format_id!*=preview][protocol^=http]/bestaudio[protocol^=http]/bestaudio/best"
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(target, download=True)
         if not info:
             return ""
-        if "entries" in info and info["entries"]:
-            for entry in info["entries"]:
-                if entry:
-                    path = ydl.prepare_filename(entry)
-                    if os.path.exists(path) and os.path.getsize(path) > 1024:
-                        return path
-            return ""
-        path = ydl.prepare_filename(info)
-        if os.path.exists(path) and os.path.getsize(path) > 1024:
-            return path
+        candidates = info["entries"] if "entries" in info and info["entries"] else [info]
+        for entry in candidates:
+            if not entry:
+                continue
+            path = ydl.prepare_filename(entry)
+            if os.path.exists(path) and os.path.getsize(path) > 300_000:
+                return path
     return ""
 
 
@@ -367,6 +365,30 @@ async def _try_sc_download_candidates(search_query: str) -> str:
     except Exception as e:
         print(f"[SC search error] {search_query}: {e}")
         return ""
+
+    if not info:
+        return ""
+
+    entries = info.get("entries") if isinstance(info, dict) and "entries" in info else [info]
+    for entry in (entries or [])[:6]:
+        if not isinstance(entry, dict):
+            continue
+        url = entry.get("url") or entry.get("webpage_url")
+        if not url:
+            continue
+        try:
+            dl_path = await loop.run_in_executor(None, _ydl_download_single_sync, url)
+            if dl_path:
+                size_mb = os.path.getsize(dl_path) / (1024 * 1024)
+                print(f"[SC downloaded] {entry.get('title') or url} ({size_mb:.2f} MB)")
+                return dl_path
+        except Exception as e:
+            err_s = str(e)
+            if "DRM protected" not in err_s:
+                print(f"[SC candidate skip] {url}: {err_s[:100]}")
+            continue
+
+    return ""
 
     if not info:
         return ""
