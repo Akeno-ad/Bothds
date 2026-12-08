@@ -19,9 +19,11 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+import aiohttp
 import discord
 import discord.gateway as _dgw
 import nacl.secret
+import yt_dlp
 from gtts import gTTS
 
 print = functools.partial(print, flush=True)
@@ -149,13 +151,42 @@ _dgw.DiscordVoiceWebSocket.received_message = _debug_recv_msg
 _dgw.DiscordVoiceWebSocket.received_binary_message = _debug_recv_bin
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 FISH_API_KEY = os.getenv("FISH_API_KEY", "sk-fish-hIsJ2qj5ENw1qyDTFIIrQgAd0mAy8ckxn7q5CZWJiZI")
 MY_USER_ID = os.getenv("MY_USER_ID")
 MAIN_CHANNEL_ID = os.getenv("MAIN_CHANNEL_ID")
 PORT = int(os.getenv("PORT", 8100))
 HOST = os.getenv("IP", "0.0.0.0")
+
+
+def _load_openrouter_keys() -> list:
+    keys = []
+    for env_name in ("OPENROUTER_API_KEY", "OPENROUTER_API_KEY_2", "OPENROUTER_API_KEY_3"):
+        val = (os.getenv(env_name) or "").strip()
+        if val and val not in keys:
+            keys.append(val)
+    extra = os.getenv("OPENROUTER_API_KEYS") or ""
+    for part in re.split(r"[\s,]+", extra):
+        part = part.strip()
+        if part and part not in keys:
+            keys.append(part)
+    return keys
+
+
+OPENROUTER_KEYS = _load_openrouter_keys()
+_or_key_index = 0
+_or_key_lock = threading.Lock()
+
+
+def _get_next_openrouter_key(advance: bool = False) -> str:
+    global _or_key_index
+    with _or_key_lock:
+        if not OPENROUTER_KEYS:
+            return ""
+        if advance:
+            _or_key_index = (_or_key_index + 1) % len(OPENROUTER_KEYS)
+        return OPENROUTER_KEYS[_or_key_index]
+
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MEMORY_FILE = os.path.join(BASE_DIR, "memory.json")
@@ -166,7 +197,6 @@ if not os.path.exists(FFMPEG_BIN):
 
 VOICE_TRIGGER_WORDS = ("юми", "юмы", "юме", "юму", "юля", "юни", "юмей", "yumi")
 
-# Каталог голосов Fish Audio: ключ -> (красивое имя, voice_id, алиасы для команд)
 FISH_VOICES = {
     "volodya": ("Володя", "5f9e15229e1c4f01a0133ab9f2b69566", ("волод", "вов")),
     "borat": ("Борат", "27ca90121c484d439304051bbd535083", ("борат",)),
@@ -181,7 +211,6 @@ FISH_VOICES = {
     "mita": ("Мита", os.getenv("FISH_VOICE_ID", "6dc11f3f67a543f6ad4537a4a347e224"), ("мит", "фиш", "fish", "рыб")),
 }
 
-# Текущий голосовой движок и активный голос Fish Audio
 CURRENT_VOICE_MODE = "gtts"
 CURRENT_FISH_VOICE_KEY = "mita"
 
@@ -215,6 +244,220 @@ last_spontaneous_reply_time = 0.0
 last_quiet_poke_date = None
 
 memory_lock = threading.Lock()
+
+# --- МУЗЫКА (ТОЛЬКО SPOTIFY + SOUNDCLOUD) ---
+music_queues = {}  # guild_id -> list[dict]
+music_current = {}  # guild_id -> dict | None
+
+YDL_FLAT_OPTS = {
+    "extract_flat": "in_playlist",
+    "quiet": True,
+    "no_warnings": True,
+    "ignoreerrors": True,
+}
+
+YDL_STREAM_OPTS = {
+    "format": "bestaudio/best",
+    "quiet": True,
+    "no_warnings": True,
+    "noplaylist": True,
+}
+
+FFMPEG_MUSIC_OPTS = {
+    "executable": FFMPEG_BIN,
+    "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
+    "options": "-vn",
+}
+
+SPOTIFY_RE = re.compile(
+    r"https?://open\.spotify\.com/(?:intl-[a-z-]+/)?(track|album|playlist)/([A-Za-z0-9]+)"
+)
+SOUNDCLOUD_URL_RE = re.compile(r"https?://(?:on\.)?soundcloud\.com/\S+")
+NEXT_DATA_RE = re.compile(
+    r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', re.S
+)
+
+
+async def parse_spotify_tracks(url: str) -> list:
+    match = SPOTIFY_RE.search(url)
+    if not match:
+        return []
+    kind, item_id = match.groups()
+    embed_url = f"https://open.spotify.com/embed/{kind}/{item_id}"
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                embed_url,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+                timeout=aiohttp.ClientTimeout(total=12),
+            ) as resp:
+                if resp.status != 200:
+                    return []
+                html = await resp.text()
+    except Exception as e:
+        print(f"[Spotify embed error] {e}")
+        return []
+
+    data_match = NEXT_DATA_RE.search(html)
+    if not data_match:
+        return []
+
+    try:
+        raw = json.loads(data_match.group(1))
+    except Exception:
+        return []
+
+    entity = (
+        raw.get("props", {})
+        .get("pageProps", {})
+        .get("state", {})
+        .get("data", {})
+        .get("entity", {})
+    )
+
+    tracks = []
+    if kind == "track":
+        title = entity.get("name") or entity.get("title")
+        artists = ", ".join(a["name"] for a in entity.get("artists", []) if "name" in a)
+        full_name = f"{artists} - {title}".strip(" -")
+        if full_name:
+            tracks.append({"title": full_name, "query": f"scsearch1:{full_name}", "source": "Spotify"})
+    else:
+        for item in entity.get("trackList", []):
+            title = item.get("title")
+            artist = item.get("subtitle", "")
+            full_name = f"{artist} - {title}".strip(" -")
+            if full_name:
+                tracks.append({"title": full_name, "query": f"scsearch1:{full_name}", "source": "Spotify"})
+
+    return tracks
+
+
+def _ydl_extract_sync(target: str, opts: dict):
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        return ydl.extract_info(target, download=False)
+
+
+async def extract_music_tracks(raw_query: str) -> list:
+    query = raw_query.strip()
+    if not query:
+        return []
+
+    if "open.spotify.com" in query:
+        return await parse_spotify_tracks(query)
+
+    sc_match = SOUNDCLOUD_URL_RE.search(query)
+    if sc_match:
+        target = sc_match.group(0).rstrip(">")
+        source_label = "SoundCloud"
+    elif query.startswith(("http://", "https://")):
+        return []
+    else:
+        target = f"scsearch1:{query}"
+        source_label = "SoundCloud"
+
+    loop = asyncio.get_running_loop()
+    try:
+        info = await loop.run_in_executor(None, _ydl_extract_sync, target, YDL_FLAT_OPTS)
+    except Exception as e:
+        print(f"[SoundCloud extract error] {e}")
+        return []
+
+    if not info:
+        return []
+
+    tracks = []
+    if "entries" in info:
+        for entry in info["entries"]:
+            if not entry:
+                continue
+            url = entry.get("url") or entry.get("webpage_url")
+            title = entry.get("title") or "Без названия"
+            if url:
+                tracks.append({"title": title, "query": url, "source": source_label})
+    else:
+        url = info.get("webpage_url") or info.get("url") or target
+        title = info.get("title") or query
+        tracks.append({"title": title, "query": url, "source": source_label})
+
+    return tracks
+
+
+async def resolve_sc_stream_url(track: dict) -> str:
+    loop = asyncio.get_running_loop()
+    try:
+        info = await loop.run_in_executor(None, _ydl_extract_sync, track["query"], YDL_STREAM_OPTS)
+        if not info:
+            return ""
+        if "entries" in info and info["entries"]:
+            info = info["entries"][0]
+        return (info.get("url") or "") if info else ""
+    except Exception as e:
+        print(f"[Stream resolve error] {track.get('title')}: {e}")
+        return ""
+
+
+async def play_next_music(guild_id: int, text_channel: discord.abc.Messageable):
+    session = voice_sessions.get(guild_id)
+    vc = session.get("vc") if session else None
+    if not vc or not vc.is_connected():
+        music_current[guild_id] = None
+        music_queues.pop(guild_id, None)
+        return
+
+    queue = music_queues.get(guild_id, [])
+    if not queue:
+        music_current[guild_id] = None
+        return
+
+    track = queue.pop(0)
+    music_current[guild_id] = track
+    stream_url = await resolve_sc_stream_url(track)
+
+    if not stream_url:
+        try:
+            await text_channel.send(f"Не смогла вытянуть поток для **{track['title']}**, скипаю дальше.")
+        except Exception:
+            pass
+        return await play_next_music(guild_id, text_channel)
+
+    if not vc.is_connected():
+        music_current[guild_id] = None
+        return
+
+    source = discord.FFmpegPCMAudio(stream_url, **FFMPEG_MUSIC_OPTS)
+
+    def _after_track(err):
+        if err:
+            print(f"[Music player error] {err}")
+        asyncio.run_coroutine_threadsafe(play_next_music(guild_id, text_channel), bot.loop)
+
+    if vc.is_playing():
+        vc.stop()
+    vc.play(source, after=_after_track)
+    try:
+        await text_channel.send(f"Врубаю ({track['source']}): **{track['title']}**")
+    except Exception:
+        pass
+
+
+def _extract_music_query(text: str) -> str:
+    sp = SPOTIFY_RE.search(text)
+    if sp:
+        return sp.group(0)
+    sc = SOUNDCLOUD_URL_RE.search(text)
+    if sc:
+        return sc.group(0).rstrip(">")
+
+    cleaned = re.sub(r"<@!?\d+>", "", text)
+    cleaned = re.sub(
+        r"\b(юми|вруби|включи|поставь|запусти|сыграй|плейлист|трек|песню|музыку|на\s+соундклоуде|в\s+соундклоуде|в\s+спотике|из\s+спотика|в\s+spotify|на\s+soundcloud)\b",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(r"\s+", " ", cleaned).strip(" ,.-!?")
 
 
 def load_memories() -> list:
@@ -338,26 +581,39 @@ def ask_llm(
         except Exception as e:
             last_err = e
 
-    if not reply_text and OPENROUTER_API_KEY:
+    if not reply_text and OPENROUTER_KEYS:
         or_headers = {
             "HTTP-Referer": "https://akeno.alwaysdata.net",
             "X-Title": "Yumi Discord Bot",
         }
-        for _ in range(2):
+        max_attempts = max(3, len(OPENROUTER_KEYS) * 2)
+        for _ in range(max_attempts):
+            api_key = _get_next_openrouter_key(advance=False)
             try:
                 reply_text = _call_chat_api(
                     "https://openrouter.ai/api/v1/chat/completions",
-                    OPENROUTER_API_KEY,
+                    api_key,
                     "openrouter/free",
                     messages,
                     or_headers,
                 )
                 if reply_text:
                     break
+                # Пустой ответ: пробуем следующий ключ или повторяем
+                if len(OPENROUTER_KEYS) > 1:
+                    _get_next_openrouter_key(advance=True)
+                time.sleep(0.8)
             except Exception as e:
                 last_err = e
-    elif not reply_text and not OPENROUTER_API_KEY and not last_err:
-        last_err = "не задан OPENROUTER_API_KEY"
+                err_str = str(e)
+                if "HTTP 429" in err_str or "HTTP 402" in err_str:
+                    _get_next_openrouter_key(advance=True)
+                else:
+                    if len(OPENROUTER_KEYS) > 1:
+                        _get_next_openrouter_key(advance=True)
+                    time.sleep(1.0)
+    elif not reply_text and not OPENROUTER_KEYS and not last_err:
+        last_err = "не заданы ключи OpenRouter"
 
     if not reply_text:
         reply_text = f"Чёт я подвисла, повтори ещё раз ({last_err or 'пустой ответ'})."
@@ -496,10 +752,6 @@ def _generate_tts_file(text: str, path: str):
 
 
 def _parse_voice_switch_command(text: str):
-    """
-    Проверяет команды смены/проверки голоса.
-    Возвращает (new_mode, new_fish_key_or_None, reply_text) или None.
-    """
     low = re.sub(r"\s+", " ", text.lower()).strip()
 
     if any(w in low for w in ("обычный голос", "обычн", "стандарт", "гугл", "gtts", "верни обычный", "верни голос", "назад", "обратно", "старый", "дефолт")):
@@ -691,7 +943,6 @@ voice_sessions = {}
 
 
 def _decrypt_rtp_payload(conn, raw_packet: bytes):
-    """Снимает транспортное шифрование Discord (aead_xchacha20_poly1305_rtpsize / xsalsa20) и возвращает (ssrc, opus_bytes)."""
     if len(raw_packet) < 16:
         return None, None
     if 72 <= (raw_packet[1] & 0x7F) <= 76:
@@ -834,6 +1085,8 @@ async def voice_session_loop(guild_id: int):
         vc = session.get("vc")
         if vc is None or not vc.is_connected():
             voice_sessions.pop(guild_id, None)
+            music_current[guild_id] = None
+            music_queues.pop(guild_id, None)
             break
 
         humans = [m for m in vc.channel.members if not m.bot]
@@ -947,6 +1200,8 @@ async def voice_session_loop(guild_id: int):
 
 
 async def _cleanup_voice_session(guild_id: int):
+    music_current[guild_id] = None
+    music_queues.pop(guild_id, None)
     old = voice_sessions.pop(guild_id, None)
     if not old:
         return
@@ -1071,7 +1326,8 @@ async def evening_quiet_watcher():
 async def on_ready():
     print(
         f"Бот запущен как {bot.user} (ID: {bot.user.id}) | "
-        f"opus={discord.opus.is_loaded()} | davey={davey is not None}"
+        f"opus={discord.opus.is_loaded()} | davey={davey is not None} | "
+        f"or_keys={len(OPENROUTER_KEYS)}"
     )
 
     await bot.change_presence(
@@ -1122,6 +1378,99 @@ async def on_message(message: discord.Message):
     content_lower = (message.content or "").lower()
 
     if is_dm or is_mentioned or "юми" in content_lower:
+        # Управление музыкой (Spotify / SoundCloud / плейлисты / очередь / скип / стоп)
+        if any(w in content_lower for w in ("скип", "дальше", "следующ")):
+            target_vc = _get_author_voice_channel(message)
+            gid = target_vc.guild.id if target_vc else (message.guild.id if message.guild else None)
+            sess = voice_sessions.get(gid) if gid else None
+            vc_obj = sess.get("vc") if sess else None
+            if vc_obj and vc_obj.is_connected() and vc_obj.is_playing():
+                vc_obj.stop()
+                await message.reply("Скипнула.", mention_author=False)
+            else:
+                await message.reply("Сейчас ничего и не играет.", mention_author=False)
+            return
+
+        if any(w in content_lower for w in ("очередь", "плейлист", "что играет")) and not SPOTIFY_RE.search(content_lower) and not SOUNDCLOUD_URL_RE.search(content_lower):
+            target_vc = _get_author_voice_channel(message)
+            gid = target_vc.guild.id if target_vc else (message.guild.id if message.guild else None)
+            cur = music_current.get(gid) if gid else None
+            q = music_queues.get(gid, []) if gid else []
+            if not cur and not q:
+                await message.reply("В очереди пусто.", mention_author=False)
+            else:
+                lines = []
+                if cur:
+                    lines.append(f"Сейчас: **{cur['title']}** ({cur['source']})")
+                for idx, item in enumerate(q[:10], start=1):
+                    lines.append(f"{idx}. {item['title']}")
+                if len(q) > 10:
+                    lines.append(f"...и ещё {len(q) - 10} треков")
+                await message.reply("\n".join(lines), mention_author=False)
+            return
+
+        if any(w in content_lower for w in ("стоп музыку", "выруби музыку", "останови музыку", "очисти очередь")):
+            target_vc = _get_author_voice_channel(message)
+            gid = target_vc.guild.id if target_vc else (message.guild.id if message.guild else None)
+            if gid:
+                music_queues.pop(gid, None)
+                music_current[gid] = None
+                sess = voice_sessions.get(gid)
+                vc_obj = sess.get("vc") if sess else None
+                if vc_obj and vc_obj.is_playing():
+                    vc_obj.stop()
+            await message.reply("Вырубила музыку и очистила очередь.", mention_author=False)
+            return
+
+        has_music_link = bool(SPOTIFY_RE.search(message.content or "") or SOUNDCLOUD_URL_RE.search(message.content or ""))
+        has_music_verb = any(
+            re.search(rf"\b{w}\b", content_lower)
+            for w in ("вруби", "включи", "поставь", "запусти", "сыграй")
+        ) and not any(w in content_lower for w in ("голос", "джаз", "войс"))
+
+        if has_music_link or has_music_verb:
+            target_vc = _get_author_voice_channel(message)
+            if not target_vc:
+                await message.reply("Зайди сначала в голосовой канал, куда музыку врубать?", mention_author=False)
+                return
+
+            music_query = _extract_music_query(message.content or "")
+            if not music_query:
+                await message.reply("Кинь ссылку на Spotify / SoundCloud или напиши название трека/плейлиста.", mention_author=False)
+                return
+
+            gid = target_vc.guild.id
+            sess = voice_sessions.get(gid)
+            already_in_vc = (
+                sess
+                and sess.get("vc")
+                and sess["vc"].is_connected()
+                and sess["vc"].channel.id == target_vc.id
+            )
+
+            if not already_in_vc:
+                sess = await join_voice_channel(target_vc, message.channel, silent_entry=True)
+                if not sess:
+                    return
+
+            tracks = await extract_music_tracks(music_query)
+            if not tracks:
+                await message.reply("Ничего не нашла по этому запросу в Spotify/SoundCloud.", mention_author=False)
+                return
+
+            q = music_queues.setdefault(gid, [])
+            q.extend(tracks)
+
+            if len(tracks) > 1:
+                await message.reply(f"Закинула в очередь **{len(tracks)}** треков.", mention_author=False)
+            else:
+                await message.reply(f"Добавила в очередь: **{tracks[0]['title']}**", mention_author=False)
+
+            vc_obj = sess.get("vc")
+            if vc_obj and vc_obj.is_connected() and not vc_obj.is_playing() and not music_current.get(gid):
+                await play_next_music(gid, message.channel)
+            return
+
         sw_cmd = _parse_voice_switch_command(content_lower)
         if sw_cmd is not None:
             new_mode, new_key, sw_text = sw_cmd
