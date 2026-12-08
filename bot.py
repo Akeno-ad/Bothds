@@ -279,6 +279,11 @@ NEXT_DATA_RE = re.compile(
 )
 
 
+def _normalize_search_text(raw: str) -> str:
+    s = re.sub(r"[-_/]+", " ", raw)
+    return re.sub(r"\s+", " ", s).strip()
+
+
 async def parse_spotify_tracks(url: str) -> list:
     match = SPOTIFY_RE.search(url)
     if not match:
@@ -322,15 +327,17 @@ async def parse_spotify_tracks(url: str) -> list:
         title = entity.get("name") or entity.get("title")
         artists = ", ".join(a["name"] for a in entity.get("artists", []) if "name" in a)
         full_name = f"{artists} - {title}".strip(" -")
+        norm_q = _normalize_search_text(full_name)
         if full_name:
-            tracks.append({"title": full_name, "query": f"scsearch6:{full_name}", "search_text": full_name, "source": "Spotify"})
+            tracks.append({"title": full_name, "query": f"scsearch12:{norm_q}", "search_text": norm_q, "source": "Spotify"})
     else:
         for item in entity.get("trackList", []):
             title = item.get("title")
             artist = item.get("subtitle", "")
             full_name = f"{artist} - {title}".strip(" -")
+            norm_q = _normalize_search_text(full_name)
             if full_name:
-                tracks.append({"title": full_name, "query": f"scsearch6:{full_name}", "search_text": full_name, "source": "Spotify"})
+                tracks.append({"title": full_name, "query": f"scsearch12:{norm_q}", "search_text": norm_q, "source": "Spotify"})
 
     return tracks
 
@@ -368,29 +375,27 @@ async def _try_sc_download_candidates(search_query: str, raw_hint: str = "") -> 
     if not info:
         return ""
 
-    entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)][:8]
+    entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)][:12]
     if not entries:
         return ""
 
-    hint_source = f"{search_query} {raw_hint}".lower()
-    hint_source = re.sub(r"^scsearch\d+:", "", hint_source)
-    words = [
-        w for w in re.findall(r"[a-zа-яё0-9]{3,}", hint_source)
-        if w not in ("remaster", "remastered", "slowed", "super", "reverb", "live", "edit", "remix", "holiday")
-    ]
+    norm_hint = _normalize_search_text(f"{search_query} {raw_hint}").lower()
+    norm_hint = re.sub(r"^scsearch\d+:", "", norm_hint)
+    stop_words = {"remaster", "remastered", "slowed", "super", "ultra", "reverb", "live", "edit", "remix", "holiday"}
+    words = [w for w in re.findall(r"[a-zа-яё0-9]{3,}", norm_hint) if w not in stop_words]
+    artist_word = words[0] if words else ""
 
-    def _matches_hint(entry: dict) -> bool:
-        if not words:
-            return True
-        haystack = " ".join([
-            str(entry.get("title") or ""),
-            str(entry.get("uploader") or ""),
-            str(entry.get("url") or ""),
-            str(entry.get("webpage_url") or ""),
-        ]).lower()
-        return any(w in haystack for w in words)
+    def _score_entry(entry: dict) -> tuple:
+        title_l = str(entry.get("title") or "").lower()
+        up_l = str(entry.get("uploader") or "").lower()
+        url_l = str(entry.get("url") or entry.get("webpage_url") or "").lower()
+        blob = f"{title_l} {up_l} {url_l}"
+        has_artist = 0 if (artist_word and artist_word in blob) else 1
+        word_hits = sum(1 for w in words if w in blob)
+        # Меньше кортеж = выше приоритет
+        return (has_artist, -word_hits)
 
-    ordered = sorted(entries, key=lambda e: 0 if _matches_hint(e) else 1)
+    ordered = sorted(entries, key=_score_entry)
 
     for entry in ordered:
         url = entry.get("url") or entry.get("webpage_url")
@@ -412,15 +417,15 @@ async def _try_sc_download_candidates(search_query: str, raw_hint: str = "") -> 
 
 
 def _simplify_track_title(title: str) -> str:
-    t = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", title)
+    t = _normalize_search_text(title)
+    t = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", t)
     t = re.sub(
         r"\b(super\s*slowed|extremly\s*slowed|ultra\s*slowed|slowed|sped\s*up|reverb|remix|edit|instrumental|best\s*part|funk|phonk)\b",
         " ",
         t,
         flags=re.IGNORECASE,
     )
-    t = re.sub(r"\s*[-–—]+\s*", " - ", t)
-    return re.sub(r"\s+", " ", t).strip(" -")
+    return re.sub(r"\s+", " ", t).strip()
 
 
 async def _download_audius_fallback(queries: list) -> str:
@@ -479,12 +484,15 @@ async def extract_music_tracks(raw_query: str) -> list:
         target = sc_match.group(0).rstrip(">")
         source_label = "SoundCloud"
         is_text_search = False
+        search_txt = ""
     elif query.startswith(("http://", "https://")):
         return []
     else:
-        target = f"scsearch6:{query}"
+        norm_q = _normalize_search_text(query)
+        target = f"scsearch12:{norm_q}"
         source_label = "SoundCloud"
         is_text_search = True
+        search_txt = norm_q
 
     loop = asyncio.get_running_loop()
     try:
@@ -500,7 +508,7 @@ async def extract_music_tracks(raw_query: str) -> list:
         entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)]
         first = entries[0] if entries else info
         title = first.get("title") or query
-        return [{"title": title, "query": target, "search_text": query, "source": source_label}]
+        return [{"title": title, "query": target, "search_text": search_txt, "source": source_label}]
 
     tracks = []
     if "entries" in info:
@@ -510,11 +518,11 @@ async def extract_music_tracks(raw_query: str) -> list:
             url = entry.get("url") or entry.get("webpage_url")
             title = entry.get("title") or "Без названия"
             if url:
-                tracks.append({"title": title, "query": url, "search_text": title, "source": source_label})
+                tracks.append({"title": title, "query": url, "search_text": _normalize_search_text(title), "source": source_label})
     else:
         url = info.get("webpage_url") or info.get("url") or target
         title = info.get("title") or query
-        tracks.append({"title": title, "query": url, "search_text": title, "source": source_label})
+        tracks.append({"title": title, "query": url, "search_text": _normalize_search_text(title), "source": source_label})
 
     return tracks
 
@@ -535,13 +543,13 @@ async def prepare_audio_file(track: dict) -> str:
     if not base_name:
         return ""
 
-    dl_path = await _try_sc_download_candidates(f"scsearch6:{base_name}", base_name)
+    dl_path = await _try_sc_download_candidates(f"scsearch12:{base_name}", base_name)
     if dl_path:
         return dl_path
 
     simple_name = _simplify_track_title(base_name)
     if simple_name and simple_name.lower() != base_name.lower():
-        dl_path = await _try_sc_download_candidates(f"scsearch6:{simple_name}", base_name)
+        dl_path = await _try_sc_download_candidates(f"scsearch12:{simple_name}", base_name)
         if dl_path:
             return dl_path
 
