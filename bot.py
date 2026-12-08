@@ -458,13 +458,13 @@ async def extract_music_tracks(raw_query: str) -> list:
     if sc_match:
         target = sc_match.group(0).rstrip(">")
         source_label = "SoundCloud"
-        search_txt = ""
+        is_text_search = False
     elif query.startswith(("http://", "https://")):
         return []
     else:
         target = f"scsearch6:{query}"
         source_label = "SoundCloud"
-        search_txt = query
+        is_text_search = True
 
     loop = asyncio.get_running_loop()
     try:
@@ -475,6 +475,13 @@ async def extract_music_tracks(raw_query: str) -> list:
 
     if not info:
         return []
+
+    # Если это был поиск по названию — берём только 1 трек (а кандидатов при DRM переберёт prepare_audio_file)
+    if is_text_search:
+        entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)]
+        first = entries[0] if entries else info
+        title = first.get("title") or query
+        return [{"title": title, "query": target, "search_text": query, "source": source_label}]
 
     tracks = []
     if "entries" in info:
@@ -488,7 +495,7 @@ async def extract_music_tracks(raw_query: str) -> list:
     else:
         url = info.get("webpage_url") or info.get("url") or target
         title = info.get("title") or query
-        tracks.append({"title": title, "query": url, "search_text": search_txt or title, "source": source_label})
+        tracks.append({"title": title, "query": url, "search_text": title, "source": source_label})
 
     return tracks
 
