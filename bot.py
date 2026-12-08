@@ -41,11 +41,9 @@ try:
 except Exception:
     davey = None
 
-# Глобальная таблица SSRC -> Discord User ID (заполняется из op=5 SPEAKING)
 GLOBAL_SSRC_TO_USER = {}
 whisper_cooldown_until = 0.0
 
-# Патчим бинарный и JSON обработчики DiscordVoiceWebSocket под davey 0.2.0
 _orig_recv_msg = _dgw.DiscordVoiceWebSocket.received_message
 _orig_recv_bin = _dgw.DiscordVoiceWebSocket.received_binary_message
 
@@ -245,19 +243,19 @@ last_quiet_poke_date = None
 
 memory_lock = threading.Lock()
 
-# --- МУЗЫКА (SPOTIFY + SOUNDCLOUD + AUDIUS БЕЗ DRM) ---
+# --- МУЗЫКА (SPOTIFY + DEEZER + YOUTUBE MUSIC + SOUNDCLOUD + AUDIUS) ---
 music_queues = {}   # guild_id -> list[dict]
 music_current = {}  # guild_id -> dict | None
 
-YDL_FLAT_OPTS = {
+YDL_SEARCH_OPTS = {
     "extract_flat": "in_playlist",
     "quiet": True,
     "no_warnings": True,
     "ignoreerrors": True,
 }
 
-YDL_SINGLE_DOWNLOAD_OPTS = {
-    "format": "bestaudio[format_id!*=preview][protocol^=http]/bestaudio[protocol^=http]/bestaudio/best",
+YDL_DOWNLOAD_OPTS = {
+    "format": "bestaudio[acodec!=none][protocol!=m3u8_native_drm]/bestaudio[acodec!=none]/bestaudio/best",
     "quiet": True,
     "no_warnings": True,
     "noplaylist": True,
@@ -278,10 +276,56 @@ NEXT_DATA_RE = re.compile(
     r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', re.S
 )
 
+BANNED_MODIFIERS = ("cover", "karaoke", "instrumental", "8d", "nightcore", "slowed", "sped up", "reverb", "live")
 
-def _normalize_search_text(raw: str) -> str:
+
+def _normalize_query(raw: str) -> str:
     s = re.sub(r"[-_/]+", " ", raw)
     return re.sub(r"\s+", " ", s).strip()
+
+
+async def _lookup_deezer_meta(query: str) -> dict:
+    """Подтягивает каноничное 'Артист - Название' и длительность трека из Deezer."""
+    clean_q = _normalize_query(query)
+    if not clean_q:
+        return {}
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                "https://api.deezer.com/search",
+                params={"q": clean_q, "limit": 5},
+                timeout=aiohttp.ClientTimeout(total=8),
+            ) as resp:
+                if resp.status != 200:
+                    return {}
+                data = await resp.json(content_type=None)
+        items = data.get("data") or []
+        if not items:
+            return {}
+
+        q_words = [w.lower() for w in re.findall(r"[a-zа-яё0-9]{3,}", clean_q)]
+        best = items[0]
+        best_score = -1
+        for it in items:
+            title = str(it.get("title") or "")
+            artist = str((it.get("artist") or {}).get("name") or "")
+            blob = f"{artist} {title}".lower()
+            score = sum(1 for w in q_words if w in blob)
+            if score > best_score:
+                best_score = score
+                best = it
+
+        title = str(best.get("title") or "").strip()
+        artist = str((best.get("artist") or {}).get("name") or "").strip()
+        duration = int(best.get("duration") or 0)
+        canonical = f"{artist} - {title}".strip(" -") if (artist or title) else clean_q
+        return {
+            "title": canonical,
+            "search_text": _normalize_query(canonical),
+            "duration": duration,
+        }
+    except Exception:
+        return {}
 
 
 async def parse_spotify_tracks(url: str) -> list:
@@ -326,18 +370,30 @@ async def parse_spotify_tracks(url: str) -> list:
     if kind == "track":
         title = entity.get("name") or entity.get("title")
         artists = ", ".join(a["name"] for a in entity.get("artists", []) if "name" in a)
+        dur_ms = entity.get("duration") or entity.get("duration_ms") or 0
+        duration_sec = int(dur_ms) // 1000 if int(dur_ms) > 1000 else int(dur_ms)
         full_name = f"{artists} - {title}".strip(" -")
-        norm_q = _normalize_search_text(full_name)
         if full_name:
-            tracks.append({"title": full_name, "query": f"scsearch12:{norm_q}", "search_text": norm_q, "source": "Spotify"})
+            tracks.append({
+                "title": full_name,
+                "search_text": _normalize_query(full_name),
+                "duration": duration_sec,
+                "source": "Spotify",
+            })
     else:
         for item in entity.get("trackList", []):
             title = item.get("title")
             artist = item.get("subtitle", "")
+            dur_ms = item.get("duration") or item.get("duration_ms") or 0
+            duration_sec = int(dur_ms) // 1000 if int(dur_ms) > 1000 else int(dur_ms)
             full_name = f"{artist} - {title}".strip(" -")
-            norm_q = _normalize_search_text(full_name)
             if full_name:
-                tracks.append({"title": full_name, "query": f"scsearch12:{norm_q}", "search_text": norm_q, "source": "Spotify"})
+                tracks.append({
+                    "title": full_name,
+                    "search_text": _normalize_query(full_name),
+                    "duration": duration_sec,
+                    "source": "Spotify",
+                })
 
     return tracks
 
@@ -347,8 +403,8 @@ def _ydl_extract_sync(target: str, opts: dict):
         return ydl.extract_info(target, download=False)
 
 
-def _ydl_download_single_sync(target: str) -> str:
-    opts = dict(YDL_SINGLE_DOWNLOAD_OPTS)
+def _ydl_download_single_sync(target: str, min_bytes: int = 1_200_000) -> str:
+    opts = dict(YDL_DOWNLOAD_OPTS)
     opts["outtmpl"] = os.path.join(tempfile.gettempdir(), f"yumi_dl_{uuid.uuid4().hex}.%(ext)s")
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(target, download=True)
@@ -359,15 +415,92 @@ def _ydl_download_single_sync(target: str) -> str:
             if not entry:
                 continue
             path = ydl.prepare_filename(entry)
-            if os.path.exists(path) and os.path.getsize(path) > 1_500_000:
+            if os.path.exists(path) and os.path.getsize(path) >= min_bytes:
                 return path
     return ""
 
 
-async def _try_sc_download_candidates(search_query: str, raw_hint: str = "") -> str:
+def _rank_candidates(entries: list, query_text: str, expected_duration: int = 0) -> list:
+    q_low = query_text.lower()
+    words = [w for w in re.findall(r"[a-zа-яё0-9]{3,}", q_low)]
+    artist_word = words[0] if words else ""
+    allow_banned = any(b in q_low for b in BANNED_MODIFIERS)
+
+    filtered = []
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        title_l = str(e.get("title") or "").lower()
+        uploader_l = str(e.get("uploader") or e.get("channel") or "").lower()
+        blob = f"{title_l} {uploader_l}"
+
+        if not allow_banned and any(b in title_l for b in BANNED_MODIFIERS):
+            continue
+
+        dur = e.get("duration")
+        if expected_duration and isinstance(dur, (int, float)) and dur > 0:
+            if abs(int(dur) - expected_duration) > 20:
+                continue
+
+        filtered.append(e)
+
+    pool = filtered if filtered else [e for e in entries if isinstance(e, dict)]
+
+    def _score(e: dict) -> tuple:
+        title_l = str(e.get("title") or "").lower()
+        uploader_l = str(e.get("uploader") or e.get("channel") or "").lower()
+        blob = f"{title_l} {uploader_l}"
+        has_artist = 0 if (artist_word and artist_word in blob) else 1
+        hits = sum(1 for w in words if w in blob)
+        is_topic = 0 if (" - topic" in uploader_l or "official audio" in title_l) else 1
+        dur_diff = 0
+        dur = e.get("duration")
+        if expected_duration and isinstance(dur, (int, float)) and dur > 0:
+            dur_diff = abs(int(dur) - expected_duration)
+        return (has_artist, is_topic, -hits, dur_diff)
+
+    return sorted(pool, key=_score)
+
+
+async def _search_and_download_yt(search_query: str, query_text: str, expected_duration: int = 0) -> str:
     loop = asyncio.get_running_loop()
     try:
-        info = await loop.run_in_executor(None, _ydl_extract_sync, search_query, YDL_FLAT_OPTS)
+        info = await loop.run_in_executor(None, _ydl_extract_sync, search_query, YDL_SEARCH_OPTS)
+    except Exception as e:
+        print(f"[YT search error] {search_query}: {e}")
+        return ""
+
+    if not info:
+        return ""
+
+    entries = list(info.get("entries") or [])
+    ranked = _rank_candidates(entries, query_text, expected_duration)
+
+    for entry in ranked[:6]:
+        url = entry.get("url") or entry.get("webpage_url")
+        if not url:
+            continue
+        if not url.startswith("http"):
+            url = f"https://www.youtube.com/watch?v={url}"
+        try:
+            dl_path = await loop.run_in_executor(None, _ydl_download_single_sync, url, 1_200_000)
+            if dl_path:
+                size_mb = os.path.getsize(dl_path) / (1024 * 1024)
+                print(f"[YT downloaded] {entry.get('title') or url} ({size_mb:.2f} MB)")
+                return dl_path
+        except Exception as e:
+            err_s = str(e)
+            if "DRM" not in err_s and "Sign in" not in err_s:
+                print(f"[YT skip] {url}: {err_s[:100]}")
+            continue
+
+    return ""
+
+
+async def _search_and_download_sc(search_query: str, query_text: str, expected_duration: int = 0) -> str:
+    loop = asyncio.get_running_loop()
+    try:
+        info = await loop.run_in_executor(None, _ydl_extract_sync, search_query, YDL_SEARCH_OPTS)
     except Exception as e:
         print(f"[SC search error] {search_query}: {e}")
         return ""
@@ -375,66 +508,29 @@ async def _try_sc_download_candidates(search_query: str, raw_hint: str = "") -> 
     if not info:
         return ""
 
-    entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)][:12]
-    if not entries:
-        return ""
+    entries = list(info.get("entries") or [])
+    ranked = _rank_candidates(entries, query_text, expected_duration)
 
-    norm_hint = _normalize_search_text(f"{search_query} {raw_hint}").lower()
-    norm_hint = re.sub(r"^scsearch\d+:", "", norm_hint)
-    stop_words = {"remaster", "remastered", "slowed", "super", "ultra", "reverb", "live", "edit", "remix", "cover"}
-    words = [w for w in re.findall(r"[a-zа-яё0-9]{3,}", norm_hint) if w not in stop_words]
-    artist_word = words[0] if words else ""
-
-    def _is_relevant(entry: dict) -> bool:
-        if not artist_word:
-            return True
-        blob = " ".join([
-            str(entry.get("title") or ""),
-            str(entry.get("uploader") or ""),
-            str(entry.get("url") or ""),
-            str(entry.get("webpage_url") or ""),
-        ]).lower()
-        return artist_word in blob
-
-    # Берём только кандидатов, где реально упоминается артист
-    relevant_entries = [e for e in entries if _is_relevant(e)]
-
-    for entry in relevant_entries:
+    for entry in ranked[:6]:
         url = entry.get("url") or entry.get("webpage_url")
         if not url:
             continue
         try:
-            dl_path = await loop.run_in_executor(None, _ydl_download_single_sync, url)
+            dl_path = await loop.run_in_executor(None, _ydl_download_single_sync, url, 1_500_000)
             if dl_path:
                 size_mb = os.path.getsize(dl_path) / (1024 * 1024)
                 print(f"[SC downloaded] {entry.get('title') or url} ({size_mb:.2f} MB)")
                 return dl_path
-        except Exception as e:
-            err_s = str(e)
-            if "DRM protected" not in err_s:
-                print(f"[SC candidate skip] {url}: {err_s[:100]}")
+        except Exception:
             continue
 
     return ""
-
-
-def _simplify_track_title(title: str) -> str:
-    t = _normalize_search_text(title)
-    t = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", t)
-    t = re.sub(
-        r"\b(super\s*slowed|extremly\s*slowed|ultra\s*slowed|slowed|sped\s*up|reverb|remix|edit|instrumental|best\s*part|funk|phonk)\b",
-        " ",
-        t,
-        flags=re.IGNORECASE,
-    )
-    return re.sub(r"\s+", " ", t).strip()
 
 
 async def _download_audius_fallback(queries: list) -> str:
     clean_queries = [q.strip() for q in queries if q and q.strip()]
     if not clean_queries:
         return ""
-
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get("https://api.audius.co", timeout=aiohttp.ClientTimeout(total=8)) as h_resp:
@@ -464,9 +560,10 @@ async def _download_audius_fallback(queries: list) -> str:
                         async with session.get(stream_url, timeout=aiohttp.ClientTimeout(total=15)) as dl_resp:
                             if dl_resp.status == 200:
                                 content = await dl_resp.read()
-                                if len(content) > 4096:
+                                if len(content) > 1_200_000:
                                     with open(tmp_path, "wb") as f:
                                         f.write(content)
+                                    print(f"[Audius downloaded] {tr.get('title') or tid} ({len(content)/(1024*1024):.2f} MB)")
                                     return tmp_path
     except Exception as e:
         print(f"[Audius fallback error] {e}")
@@ -484,78 +581,94 @@ async def extract_music_tracks(raw_query: str) -> list:
     sc_match = SOUNDCLOUD_URL_RE.search(query)
     if sc_match:
         target = sc_match.group(0).rstrip(">")
-        source_label = "SoundCloud"
-        is_text_search = False
-        search_txt = ""
-    elif query.startswith(("http://", "https://")):
+        loop = asyncio.get_running_loop()
+        try:
+            info = await loop.run_in_executor(None, _ydl_extract_sync, target, YDL_SEARCH_OPTS)
+        except Exception as e:
+            print(f"[SC url error] {e}")
+            return []
+        if not info:
+            return []
+        if "entries" in info and info["entries"]:
+            out = []
+            for e in info["entries"]:
+                if e and (e.get("url") or e.get("webpage_url")):
+                    t = e.get("title") or "Без названия"
+                    out.append({
+                        "title": t,
+                        "direct_url": e.get("url") or e.get("webpage_url"),
+                        "search_text": _normalize_query(t),
+                        "duration": int(e.get("duration") or 0),
+                        "source": "SoundCloud",
+                    })
+            return out
+        t = info.get("title") or target
+        return [{
+            "title": t,
+            "direct_url": info.get("webpage_url") or info.get("url") or target,
+            "search_text": _normalize_query(t),
+            "duration": int(info.get("duration") or 0),
+            "source": "SoundCloud",
+        }]
+
+    if query.startswith(("http://", "https://")):
         return []
-    else:
-        norm_q = _normalize_search_text(query)
-        target = f"scsearch12:{norm_q}"
-        source_label = "SoundCloud"
-        is_text_search = True
-        search_txt = norm_q
 
-    loop = asyncio.get_running_loop()
-    try:
-        info = await loop.run_in_executor(None, _ydl_extract_sync, target, YDL_FLAT_OPTS)
-    except Exception as e:
-        print(f"[SoundCloud extract error] {e}")
-        return []
+    norm_q = _normalize_query(query)
+    dz = await _lookup_deezer_meta(norm_q)
+    display_title = dz.get("title") or query
+    search_txt = dz.get("search_text") or norm_q
+    duration_sec = dz.get("duration") or 0
 
-    if not info:
-        return []
-
-    if is_text_search:
-        entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)]
-        first = entries[0] if entries else info
-        title = first.get("title") or query
-        return [{"title": title, "query": target, "search_text": search_txt, "source": source_label}]
-
-    tracks = []
-    if "entries" in info:
-        for entry in info["entries"]:
-            if not entry:
-                continue
-            url = entry.get("url") or entry.get("webpage_url")
-            title = entry.get("title") or "Без названия"
-            if url:
-                tracks.append({"title": title, "query": url, "search_text": _normalize_search_text(title), "source": source_label})
-    else:
-        url = info.get("webpage_url") or info.get("url") or target
-        title = info.get("title") or query
-        tracks.append({"title": title, "query": url, "search_text": _normalize_search_text(title), "source": source_label})
-
-    return tracks
+    return [{
+        "title": display_title,
+        "search_text": search_txt,
+        "raw_query": norm_q,
+        "duration": duration_sec,
+        "source": "Deezer + YT Music",
+    }]
 
 
 async def prepare_audio_file(track: dict) -> str:
-    if track.get("query", "").startswith("http"):
-        loop = asyncio.get_running_loop()
-        try:
-            dl_path = await loop.run_in_executor(None, _ydl_download_single_sync, track["query"])
-            if dl_path:
-                return dl_path
-        except Exception as e:
-            err_s = str(e)
-            if "DRM protected" not in err_s:
-                print(f"[SC direct dl error] {track.get('title')}: {err_s[:100]}")
+    loop = asyncio.get_running_loop()
 
-    base_name = (track.get("search_text") or track.get("title") or "").strip()
-    if not base_name:
+    # 1. Прямая ссылка на SoundCloud
+    if track.get("direct_url"):
+        try:
+            dl_path = await loop.run_in_executor(None, _ydl_download_single_sync, track["direct_url"], 1_500_000)
+            if dl_path:
+                track["source"] = "SoundCloud"
+                return dl_path
+        except Exception:
+            pass
+
+    canonical = (track.get("search_text") or track.get("title") or "").strip()
+    raw_q = (track.get("raw_query") or canonical).strip()
+    expected_dur = int(track.get("duration") or 0)
+
+    if not canonical and not raw_q:
         return ""
 
-    dl_path = await _try_sc_download_candidates(f"scsearch12:{base_name}", base_name)
-    if dl_path:
-        return dl_path
+    # 2. Основной поиск — YouTube Music / YouTube по каноничному названию и исходному запросу
+    for q_try in (canonical, raw_q):
+        if not q_try:
+            continue
+        yt_path = await _search_and_download_yt(f"ytsearch8:{q_try}", q_try, expected_dur)
+        if yt_path:
+            track["source"] = "YouTube Music"
+            return yt_path
 
-    simple_name = _simplify_track_title(base_name)
-    if simple_name and simple_name.lower() != base_name.lower():
-        dl_path = await _try_sc_download_candidates(f"scsearch12:{simple_name}", base_name)
-        if dl_path:
-            return dl_path
+    # 3. Запасной поиск — SoundCloud
+    for q_try in (canonical, raw_q):
+        if not q_try:
+            continue
+        sc_path = await _search_and_download_sc(f"scsearch8:{q_try}", q_try, expected_dur)
+        if sc_path:
+            track["source"] = "SoundCloud"
+            return sc_path
 
-    aud_path = await _download_audius_fallback([base_name, simple_name])
+    # 4. Финальный резерв без DRM — Audius
+    aud_path = await _download_audius_fallback([canonical, raw_q])
     if aud_path:
         track["source"] = "Audius"
         return aud_path
@@ -593,7 +706,7 @@ async def play_next_music(guild_id: int, text_channel: discord.abc.Messageable):
     audio_path = await prepare_audio_file(track)
 
     if not audio_path:
-        print(f"[Music skip] Не удалось скачать без DRM: {track['title']}")
+        print(f"[Music skip] Не удалось найти/скачать: {track['title']}")
         return await play_next_music(guild_id, text_channel)
 
     if not vc.is_connected():
@@ -633,7 +746,7 @@ def _extract_music_query(text: str) -> str:
 
     cleaned = re.sub(r"<@!?\d+>", "", text)
     cleaned = re.sub(
-        r"\b(юми|вруби|включи|поставь|запусти|сыграй|плейлист|трек|песню|музыку|на\s+соундклоуде|в\s+соундклоуде|в\s+спотике|из\s+спотика|в\s+spotify|на\s+soundcloud)\b",
+        r"\b(юми|вруби|включи|поставь|запусти|сыграй|плейлист|трек|песню|музыку|на\s+соундклоуде|в\s+соундклоуде|в\s+спотике|из\s+спотика|в\s+spotify|на\s+soundcloud|в\s+ютубе|на\s+ютубе)\b",
         " ",
         cleaned,
         flags=re.IGNORECASE,
@@ -1634,7 +1747,7 @@ async def on_message(message: discord.Message):
 
             tracks = await extract_music_tracks(music_query)
             if not tracks:
-                await message.reply("Ничего не нашла по этому запросу в Spotify/SoundCloud.", mention_author=False)
+                await message.reply("Ничего не нашла по этому запросу.", mention_author=False)
                 return
 
             q = music_queues.setdefault(gid, [])
