@@ -758,8 +758,7 @@ def _safe_remove_file(path: str):
 
 
 def _normalize_query(text: str) -> str:
-    cleaned = re.sub(r"\s+", " ", str(text or "")).strip(" -–—")
-    return cleaned
+    return re.sub(r"\s+", " ", str(text or "")).strip(" -–—")
 
 
 def _extract_music_query(text: str) -> str:
@@ -781,7 +780,6 @@ def _extract_music_query(text: str) -> str:
 
 
 async def _lookup_deezer_metadata(query: str) -> tuple:
-    """Возвращает (красивое_название, длительность_в_сек) через открытый Deezer API."""
     clean_q = re.sub(r"\(.*?remaster.*?\)|\[.*?remaster.*?\]", "", query, flags=re.IGNORECASE).strip() or query
     try:
         async with aiohttp.ClientSession() as session:
@@ -1135,6 +1133,142 @@ async def prepare_audio_file(track: dict) -> str:
         return aud_path
 
     return ""
+
+
+intents = discord.Intents.default()
+intents.message_content = True
+intents.members = True
+intents.voice_states = True
+
+bot = discord.Client(intents=intents)
+voice_sessions = {}
+
+
+def _decrypt_rtp_payload(conn, raw_packet: bytes):
+    """Снимает транспортное шифрование Discord (aead_xchacha20_poly1305_rtpsize / xsalsa20) и возвращает (ssrc, opus_bytes)."""
+    if len(raw_packet) < 16:
+        return None, None
+    if 72 <= (raw_packet[1] & 0x7F) <= 76:
+        return None, None
+
+    first_byte = raw_packet[0]
+    cc = first_byte & 0x0F
+    has_ext = bool(first_byte & 0x10)
+    header_len = 12 + cc * 4
+    if len(raw_packet) <= header_len + 4:
+        return None, None
+
+    ssrc = struct.unpack(">I", raw_packet[8:12])[0]
+    secret_key = getattr(conn, "secret_key", None)
+    mode = getattr(conn, "mode", "")
+    if not secret_key or not isinstance(secret_key, (list, bytes, bytearray)):
+        return None, None
+
+    key_bytes = bytes(secret_key)
+
+    if mode == "aead_xchacha20_poly1305_rtpsize":
+        aad_len = header_len + (4 if has_ext else 0)
+        if len(raw_packet) < aad_len + 4 + 16:
+            return None, None
+        header = raw_packet[:aad_len]
+        nonce = bytearray(24)
+        nonce[:4] = raw_packet[-4:]
+        ciphertext = raw_packet[aad_len:-4]
+        box = nacl.secret.Aead(key_bytes)
+        plaintext = box.decrypt(ciphertext, header, bytes(nonce))
+        if has_ext:
+            ext_words = struct.unpack(">H", raw_packet[header_len + 2 : header_len + 4])[0]
+            ext_bytes = ext_words * 4
+            if len(plaintext) > ext_bytes:
+                plaintext = plaintext[ext_bytes:]
+        return ssrc, plaintext
+
+    header = raw_packet[:header_len]
+    box = nacl.secret.SecretBox(key_bytes)
+    nonce = bytearray(24)
+    if mode.endswith("_lite"):
+        nonce[:4] = raw_packet[-4:]
+        ciphertext = raw_packet[header_len:-4]
+    elif mode.endswith("_suffix"):
+        nonce[:] = raw_packet[-24:]
+        ciphertext = raw_packet[header_len:-24]
+    else:
+        nonce[:12] = header
+        ciphertext = raw_packet[header_len:]
+    plaintext = box.decrypt(ciphertext, bytes(nonce))
+    if has_ext and len(plaintext) >= 4:
+        ext_words = struct.unpack(">H", plaintext[2:4])[0]
+        ext_bytes = 4 + ext_words * 4
+        if len(plaintext) > ext_bytes:
+            plaintext = plaintext[ext_bytes:]
+    return ssrc, plaintext
+
+
+def _make_socket_callback(session: dict):
+    decoders = {}
+
+    def _on_udp_packet(data: bytes):
+        vc = session.get("vc")
+        if vc is None or not vc.is_connected() or vc.is_playing():
+            return
+        conn = getattr(vc, "_connection", None)
+        if conn is None:
+            return
+
+        try:
+            ssrc, opus_payload = _decrypt_rtp_payload(conn, data)
+            if ssrc is None or not opus_payload:
+                return
+
+            user_id = GLOBAL_SSRC_TO_USER.get(int(ssrc))
+            if user_id is None and hasattr(conn, "_get_user_id_from_ssrc"):
+                uid_tmp = conn._get_user_id_from_ssrc(ssrc)
+                if uid_tmp is not None:
+                    user_id = int(uid_tmp)
+                    GLOBAL_SSRC_TO_USER[int(ssrc)] = user_id
+
+            if user_id is None and vc.channel:
+                humans = [m.id for m in vc.channel.members if not m.bot]
+                if len(humans) == 1:
+                    user_id = int(humans[0])
+                    GLOBAL_SSRC_TO_USER[int(ssrc)] = user_id
+
+            if user_id is None:
+                return
+
+            dave_sess = getattr(conn, "dave_session", None)
+            if dave_sess is not None and davey is not None:
+                dec_dave = dave_sess.decrypt(int(user_id), davey.MediaType.audio, bytes(opus_payload))
+                if dec_dave:
+                    opus_payload = dec_dave
+
+            if len(opus_payload) <= 3:
+                return
+
+            decoder = decoders.get(ssrc)
+            if decoder is None:
+                decoder = discord.opus.Decoder()
+                decoders[ssrc] = decoder
+
+            pcm = decoder.decode(bytes(opus_payload), fec=False)
+            if not pcm:
+                return
+
+            speaker_key = int(user_id)
+            if speaker_key not in session["names"] and vc.channel:
+                member = vc.channel.guild.get_member(speaker_key)
+                session["names"][speaker_key] = member.display_name if member else "Участник"
+
+            buf = session["buffers"].setdefault(speaker_key, bytearray())
+            buf.extend(pcm)
+            session["last_spoke"][speaker_key] = time.time()
+
+            if len(buf) > 48000 * 4 * 12:
+                del buf[: 48000 * 4 * 2]
+        except Exception:
+            pass
+
+    return _on_udp_packet
 
 
 async def play_next_music(guild_id: int, text_channel: discord.abc.Messageable = None):
