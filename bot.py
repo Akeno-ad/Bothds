@@ -206,6 +206,9 @@ SYSTEM_PROMPT = (
     "Участники сервера (учитывай их пол при обращении): "
     "Malina (создатель сервера), Блудовский колпак, ARTIK, Ashy?, neKeq, Che Sosun — это парни, обращайся к ним строго в мужском роде; "
     "thu_. — пол неизвестен, общайся нейтрально без привязки к роду. "
+    "Если кто-то (включая самого Malina) спрашивает «кто папочка?», «кто твой папочка?» или задаёт похожий вопрос про папочку, "
+    "каждый раз придумывай новый, разный по формулировке ответ в своём живом стиле (с иронией, дерзостью или подколом, не повторяя одни и те же фразы), "
+    "но по сути всегда однозначно отвечай, что твой единственный папочка и батя здесь — Malina. "
     "Ленту сообщений с сервера ниже используй ТОЛЬКО если тебя прямо спросят, что нового или что происходит на сервере — в обычном диалоге не приплетай её просто так. "
     "ПАМЯТЬ: Если собеседник сообщил о себе или друзьях важный новый факт (имя, игру, привычку, мем, событие), "
     "добавь в самом конце ответа скрытый тег [MEM: краткий факт с ником]. Например: [MEM: Malina любит играть в Mafia 2]. "
@@ -1500,10 +1503,13 @@ async def _cleanup_voice_session(guild_id: int):
         _safe_remove_file(cur["file_path"])
 
     old = voice_sessions.pop(guild_id, None)
-    if not old:
-        return
-    vc = old.get("vc")
-    cb = old.get("callback")
+    vc = old.get("vc") if old else None
+    cb = old.get("callback") if old else None
+
+    guild = bot.get_guild(guild_id)
+    if vc is None and guild and guild.voice_client:
+        vc = guild.voice_client
+
     if vc:
         conn = getattr(vc, "_connection", None)
         reader = getattr(conn, "_socket_reader", None) if conn else None
@@ -1512,11 +1518,11 @@ async def _cleanup_voice_session(guild_id: int):
                 reader.unregister(cb)
             except Exception:
                 pass
-        if vc.is_connected():
-            try:
-                await vc.disconnect(force=True)
-            except Exception:
-                pass
+        try:
+            await vc.disconnect(force=True)
+        except Exception:
+            pass
+        await asyncio.sleep(0.2)
 
 
 async def join_voice_channel(
@@ -1531,10 +1537,42 @@ async def join_voice_channel(
         await text_channel.send("Добавь `GROQ_API_KEY` в переменные на Alwaysdata, чтобы я могла слышать микрофоны в войсе!")
         return None
 
+    existing = voice_sessions.get(guild_id)
+    existing_vc = (existing.get("vc") if existing else None) or channel.guild.voice_client
+    if existing_vc and existing_vc.is_connected() and existing_vc.channel and existing_vc.channel.id == channel.id:
+        try:
+            await existing_vc.edit(deafen=music_mode, mute=False)
+        except Exception:
+            pass
+        if existing and existing.get("vc") is existing_vc:
+            if music_mode:
+                cb = existing.get("callback")
+                conn = getattr(existing_vc, "_connection", None)
+                reader = getattr(conn, "_socket_reader", None) if conn else None
+                if reader and cb:
+                    try:
+                        reader.unregister(cb)
+                    except Exception:
+                        pass
+                existing["callback"] = None
+            return existing
+
     await _cleanup_voice_session(guild_id)
 
     try:
         vc = await channel.connect(self_deaf=music_mode)
+    except discord.ClientException as e:
+        if "Already connected" in str(e) and channel.guild.voice_client:
+            try:
+                await channel.guild.voice_client.disconnect(force=True)
+                await asyncio.sleep(0.3)
+                vc = await channel.connect(self_deaf=music_mode)
+            except Exception as e2:
+                await text_channel.send(f"Не смогла залететь в войс: `{e2}`")
+                return None
+        else:
+            await text_channel.send(f"Не смогла залететь в войс: `{e}`")
+            return None
     except Exception as e:
         await text_channel.send(f"Не смогла залететь в войс: `{e}`")
         return None
