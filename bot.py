@@ -176,6 +176,7 @@ HOST = os.getenv("IP", "0.0.0.0")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MEMORY_FILE = os.path.join(BASE_DIR, "memory.json")
 COOKIES_FILE = os.path.join(BASE_DIR, "cookies.txt")
+COOKIES_AUTH_FILE = os.path.join(BASE_DIR, "cookies_auth.txt")
 MUSIC_TMP_DIR = os.path.join(tempfile.gettempdir(), "yumi_music")
 os.makedirs(MUSIC_TMP_DIR, exist_ok=True)
 
@@ -811,7 +812,15 @@ def _parse_random_genre(text: str):
     return None
 
 
-def _build_ydl_opts(download: bool) -> dict:
+def _safe_remove_file(path: str):
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+
+
+def _build_ydl_opts(download: bool) -> tuple:
     opts = {
         "quiet": True,
         "no_warnings": True,
@@ -830,9 +839,19 @@ def _build_ydl_opts(download: bool) -> dict:
         opts["skip_download"] = True
         opts["extract_flat"] = True
 
-    if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 100:
-        opts["cookiefile"] = COOKIES_FILE
-    return opts
+    src_cookies = COOKIES_AUTH_FILE if os.path.exists(COOKIES_AUTH_FILE) else COOKIES_FILE
+    tmp_cookies = ""
+    if os.path.exists(src_cookies) and os.path.getsize(src_cookies) > 100:
+        try:
+            tmp_cookies = os.path.join(MUSIC_TMP_DIR, f"ck_{uuid.uuid4().hex}.txt")
+            with open(src_cookies, "rb") as rf, open(tmp_cookies, "wb") as wf:
+                wf.write(rf.read())
+            os.chmod(tmp_cookies, 0o600)
+            opts["cookiefile"] = tmp_cookies
+        except Exception:
+            tmp_cookies = ""
+            opts["cookiefile"] = src_cookies
+    return opts, tmp_cookies
 
 
 FFMPEG_FILE_OPTS = {
@@ -848,14 +867,6 @@ def _get_music_lock(guild_id: int) -> asyncio.Lock:
         lock = asyncio.Lock()
         music_locks[guild_id] = lock
     return lock
-
-
-def _safe_remove_file(path: str):
-    if path and os.path.exists(path):
-        try:
-            os.remove(path)
-        except Exception:
-            pass
 
 
 def _normalize_query(text: str) -> str:
@@ -1089,7 +1100,7 @@ def _ydl_download_target_sync(target: str) -> str:
         return ""
     file_id = f"tr_{uuid.uuid4().hex}"
     out_tmpl = os.path.join(MUSIC_TMP_DIR, f"{file_id}.%(ext)s")
-    opts = _build_ydl_opts(download=True)
+    opts, tmp_cookies = _build_ydl_opts(download=True)
     opts["outtmpl"] = out_tmpl
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -1101,18 +1112,22 @@ def _ydl_download_target_sync(target: str) -> str:
             if fname.startswith(file_id):
                 _safe_remove_file(os.path.join(MUSIC_TMP_DIR, fname))
         return ""
+    finally:
+        _safe_remove_file(tmp_cookies)
 
 
 def _ydl_search_and_download_sync(search_query: str, match_text: str, expected_dur: int) -> tuple:
     if yt_dlp is None:
         return "", ""
-    opts = _build_ydl_opts(download=False)
+    opts, tmp_cookies = _build_ydl_opts(download=False)
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(search_query, download=False)
     except Exception as e:
         print(f"[yt-dlp search err] {search_query}: {e}")
         return "", ""
+    finally:
+        _safe_remove_file(tmp_cookies)
 
     entries = []
     if isinstance(info, dict):
