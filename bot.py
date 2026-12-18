@@ -157,6 +157,15 @@ _dgw.DiscordVoiceWebSocket.received_binary_message = _debug_recv_bin
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+OPENROUTER_KEYS = [
+    k.strip()
+    for k in (
+        OPENROUTER_API_KEY,
+        os.getenv("OPENROUTER_API_KEY_2"),
+        os.getenv("OPENROUTER_API_KEY_3"),
+    )
+    if k and k.strip()
+]
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 FISH_API_KEY = os.getenv("FISH_API_KEY", "sk-fish-hIsJ2qj5ENw1qyDTFIIrQgAd0mAy8ckxn7q5CZWJiZI")
 MY_USER_ID = os.getenv("MY_USER_ID")
@@ -212,10 +221,7 @@ SYSTEM_PROMPT = (
     "Ленту сообщений с сервера ниже используй ТОЛЬКО если тебя прямо спросят, что нового или что происходит на сервере — в обычном диалоге не приплетай её просто так. "
     "ПАМЯТЬ: Если собеседник сообщил о себе или друзьях важный новый факт (имя, игру, привычку, мем, событие), "
     "добавь в самом конце ответа скрытый тег [MEM: краткий факт с ником]. Например: [MEM: Malina любит играть в Mafia 2]. "
-    "Пиши этот тег только для реально стоящих фактов, не на каждое сообщение. "
-    "ОТПРАВКА В ОБЩИЙ ЧАТ: Если хозяин сервера (Malina) в личных сообщениях просит тебя что-то написать, передать или объявить на сервере, "
-    "добавь в конец своего ответа скрытый тег [SAY: текст сообщения для сервера, написанный от твоего имени в твоём стиле]. "
-    "Например: [SAY: Пацаны, Malina просил передать, что он сейчас занят, не теряйте]."
+    "Пиши этот тег только для реально стоящих фактов, не на каждое сообщение."
 )
 
 chat_history = {}
@@ -297,6 +303,29 @@ def _call_chat_api(
     return cleaned
 
 
+def _warmup_openrouter_sync():
+    if not OPENROUTER_KEYS:
+        return
+    or_headers = {
+        "HTTP-Referer": "https://akeno.alwaysdata.net",
+        "X-Title": "Yumi Discord Bot",
+    }
+    messages = [{"role": "user", "content": "привет"}]
+    for api_k in OPENROUTER_KEYS:
+        try:
+            _call_chat_api(
+                "https://openrouter.ai/api/v1/chat/completions",
+                api_k,
+                "openrouter/free",
+                messages,
+                or_headers,
+                max_tokens=16,
+            )
+            break
+        except Exception:
+            continue
+
+
 def ask_llm(
     channel_id: int,
     user_name: str,
@@ -338,46 +367,63 @@ def ask_llm(
     reply_text = ""
     last_err = None
 
-    if prefer_fast_groq and GROQ_API_KEY and not image_urls:
-        try:
-            reply_text = _call_chat_api(
-                "https://api.groq.com/openai/v1/chat/completions",
-                GROQ_API_KEY,
-                "llama-3.1-8b-instant",
-                messages,
-                max_tokens=95,
-            )
-        except Exception as e:
-            last_err = e
-
-    if not reply_text and OPENROUTER_API_KEY:
-        or_headers = {
-            "HTTP-Referer": "https://akeno.alwaysdata.net",
-            "X-Title": "Yumi Discord Bot",
-        }
-        for _ in range(2):
+    # Если фото — сначала Groq vision
+    if image_urls and GROQ_API_KEY:
+        for gm in ("meta-llama/llama-4-scout-17b-16e-instruct", "llama-3.2-11b-vision-instruct"):
             try:
                 reply_text = _call_chat_api(
-                    "https://openrouter.ai/api/v1/chat/completions",
-                    OPENROUTER_API_KEY,
-                    "openrouter/free",
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    GROQ_API_KEY,
+                    gm,
                     messages,
-                    or_headers,
+                    max_tokens=300,
                 )
                 if reply_text:
                     break
             except Exception as e:
                 last_err = e
-    elif not reply_text and not OPENROUTER_API_KEY and not last_err:
+
+    # Основа: OpenRouter, все 3 ключа по 2 попытки на каждый
+    if not reply_text and OPENROUTER_KEYS:
+        or_headers = {
+            "HTTP-Referer": "https://akeno.alwaysdata.net",
+            "X-Title": "Yumi Discord Bot",
+        }
+        for api_k in OPENROUTER_KEYS:
+            for _ in range(2):
+                try:
+                    reply_text = _call_chat_api(
+                        "https://openrouter.ai/api/v1/chat/completions",
+                        api_k,
+                        "openrouter/free",
+                        messages,
+                        or_headers,
+                        max_tokens=110 if prefer_fast_groq else 350,
+                    )
+                    if reply_text:
+                        break
+                except Exception as e:
+                    last_err = e
+            if reply_text:
+                break
+    elif not reply_text and not OPENROUTER_KEYS and not last_err:
         last_err = "не задан OPENROUTER_API_KEY"
 
     if not reply_text:
-        reply_text = f"Чёт я подвисла, повтори ещё раз ({last_err or 'пустой ответ'})."
+        if "папочк" in (text or "").lower():
+            reply_text = random.choice([
+                "Ты чё забыл? Папочка здесь один — Malina, остальные лесом.",
+                "Естественно Malina, кто ж ещё тут главный папочка.",
+                "Спроси ещё раз — ответ не меняется: папочка у меня Malina.",
+            ])
+        else:
+            reply_text = f"Чёт я подвисла, повтори ещё раз ({last_err or 'пустой ответ'})."
 
     found_mems = re.findall(r"\[MEM:\s*(.*?)\]", reply_text, flags=re.IGNORECASE)
     for fact in found_mems:
         save_memory(fact)
     reply_text = re.sub(r"\[MEM:\s*.*?\]", "", reply_text, flags=re.IGNORECASE).strip()
+    reply_text = re.sub(r"\[SAY:\s*.*?\]", "", reply_text, flags=re.IGNORECASE | re.DOTALL).strip()
 
     if not reply_text:
         reply_text = "Ага, поняла."
@@ -689,10 +735,10 @@ def start_web_server():
     server.serve_forever()
 
 
-# --- МУЗЫКАЛЬНЫЙ МОДУЛЬ (SPOTIFY / YT / SOUNDCLOUD / AUDIUS + БЕСКОНЕЧНЫЙ РАНДОМ) ---
+# --- МУЗЫКАЛЬНЫЙ МОДУЛЬ (SPOTIFY / YT / SOUNDCLOUD / AUDIUS + РАНДОМ ПО КАТЕГОРИЯМ) ---
 music_queues = {}       # guild_id -> list[dict]
 music_current = {}      # guild_id -> dict | None
-music_random_mode = {}  # guild_id -> bool
+music_random_mode = {}  # guild_id -> bool | str (None/False, True, или ключ категории)
 music_channels = {}     # guild_id -> TextChannel/DMChannel
 music_locks = {}        # guild_id -> asyncio.Lock
 
@@ -717,6 +763,53 @@ RANDOM_SEEDS = (
     "aerosmith", "bon jovi", "led zeppelin", "fleetwood mac", "beatles", "animals",
     "kiss", "sade", "chris isaak", "elton john", "radiohead", "eagles"
 )
+
+RANDOM_GENRE_SEEDS = {
+    "классика": ("beethoven", "mozart", "vivaldi", "chopin", "tchaikovsky", "bach", "classical piano"),
+    "весёлая": ("happy", "party", "dance", "fun", "summer", "disco", "groove", "upbeat"),
+    "грустная": ("sad", "melancholy", "tears", "lonely", "goodbye", "ballad", "rain", "hurt"),
+    "металл": ("metallica", "slipknot", "rammstein", "iron maiden", "system of a down", "korn", "megadeth"),
+    "поп": ("pop", "dua lipa", "the weeknd", "ariana grande", "taylor swift", "bruno mars", "billie eilish"),
+    "рок": ("queen", "ac dc", "nirvana", "led zeppelin", "foo fighters", "red hot chili peppers", "linkin park"),
+    "электроника": ("edm", "synthwave", "house", "techno", "daft punk", "prodigy", "trance"),
+    "джаз": ("jazz", "miles davis", "louis armstrong", "frank sinatra", "nina simone", "bossa nova"),
+    "рэп": ("hip hop", "rap", "eminem", "dr dre", "kendrick lamar", "2pac", "nas"),
+}
+
+RANDOM_GENRE_ALIASES = {
+    "классик": "классика",
+    "классич": "классика",
+    "весел": "весёлая",
+    "весёлая": "весёлая",
+    "веселая": "весёлая",
+    "бодр": "весёлая",
+    "грустн": "грустная",
+    "печаль": "грустная",
+    "меланхол": "грустная",
+    "метал": "металл",
+    "металл": "металл",
+    "тяжел": "металл",
+    "поп": "поп",
+    "попса": "поп",
+    "рок": "рок",
+    "электрон": "электроника",
+    "эдм": "электроника",
+    "синт": "электроника",
+    "джаз": "джаз",
+    "рэп": "рэп",
+    "реп": "рэп",
+    "хип-хоп": "рэп",
+    "хип хоп": "рэп",
+}
+
+
+def _parse_random_genre(text: str):
+    low = (text or "").lower()
+    for alias, canon in RANDOM_GENRE_ALIASES.items():
+        if re.search(rf"(?<!\w){re.escape(alias)}", low):
+            return canon
+    return None
+
 
 YDL_SEARCH_OPTS = {
     "quiet": True,
@@ -886,9 +979,15 @@ async def parse_spotify_tracks(url: str) -> list:
     return tracks
 
 
-async def fetch_random_deezer_track() -> dict:
-    seed = random.choice(RANDOM_SEEDS)
-    offset = random.randint(0, 60)
+async def fetch_random_deezer_track(genre: str = None) -> dict:
+    if genre and genre in RANDOM_GENRE_SEEDS:
+        seed = random.choice(RANDOM_GENRE_SEEDS[genre])
+        src_label = f"Deezer ({genre})"
+    else:
+        seed = random.choice(RANDOM_SEEDS)
+        src_label = "Deezer Random"
+
+    offset = random.randint(0, 40)
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(
@@ -902,7 +1001,7 @@ async def fetch_random_deezer_track() -> dict:
         items = [
             it for it in (data.get("data") or [])
             if isinstance(it, dict)
-            and 90 <= int(it.get("duration") or 0) <= 480
+            and 75 <= int(it.get("duration") or 0) <= 540
             and not any(b in str(it.get("title") or "").lower() for b in ("remix", "karaoke", "instrumental", "live"))
         ]
         if not items:
@@ -916,7 +1015,7 @@ async def fetch_random_deezer_track() -> dict:
             "search_text": _normalize_query(full_name),
             "raw_query": _normalize_query(full_name),
             "duration": int(pick.get("duration") or 0),
-            "source": "Deezer Random",
+            "source": src_label,
         }
     except Exception as e:
         print(f"[Random track err] {e}")
@@ -1113,7 +1212,8 @@ async def prepare_audio_file(track: dict) -> str:
                 None, _ydl_search_and_download_sync, f"ytsearch8:{q_try}", q_try, expected_dur
             )
         if dl_path:
-            track["source"] = "YouTube Music"
+            if not track.get("source") or track.get("source") == "Поиск":
+                track["source"] = "YouTube Music"
             if found_title and not track.get("title"):
                 track["title"] = found_title
             return dl_path
@@ -1290,8 +1390,10 @@ async def play_next_music(guild_id: int, text_channel: discord.abc.Messageable =
 
         queue = music_queues.setdefault(guild_id, [])
         if not queue:
-            if music_random_mode.get(guild_id):
-                rnd_track = await fetch_random_deezer_track()
+            rnd_mode = music_random_mode.get(guild_id)
+            if rnd_mode:
+                genre = rnd_mode if isinstance(rnd_mode, str) else None
+                rnd_track = await fetch_random_deezer_track(genre)
                 if rnd_track:
                     queue.append(rnd_track)
                 else:
@@ -1628,6 +1730,23 @@ def _find_main_channel():
     return None
 
 
+async def hourly_warmup_watcher():
+    await bot.wait_until_ready()
+    kyiv_tz = timezone(timedelta(hours=2))
+    last_warmed_hour = None
+
+    while not bot.is_closed():
+        now_local = datetime.now(kyiv_tz)
+        hour_key = now_local.strftime("%Y-%m-%d %H")
+        if now_local.minute == 0 and hour_key != last_warmed_hour:
+            last_warmed_hour = hour_key
+            try:
+                await bot.loop.run_in_executor(None, _warmup_openrouter_sync)
+            except Exception:
+                pass
+        await asyncio.sleep(30)
+
+
 async def evening_quiet_watcher():
     global last_quiet_poke_date
     await bot.wait_until_ready()
@@ -1693,6 +1812,7 @@ async def on_ready():
         server_feed.append(line)
 
     bot.loop.create_task(evening_quiet_watcher())
+    bot.loop.create_task(hourly_warmup_watcher())
 
 
 def _get_author_voice_channel(message: discord.Message):
@@ -1736,8 +1856,10 @@ async def on_message(message: discord.Message):
             cur = music_current.get(gid) if gid else None
             q = music_queues.get(gid, []) if gid else []
             if not cur and not q:
-                if gid and music_random_mode.get(gid):
-                    await message.reply("Сейчас крутится бесконечный рандом.", mention_author=False)
+                rnd_mode = music_random_mode.get(gid) if gid else None
+                if rnd_mode:
+                    label = f" ({rnd_mode})" if isinstance(rnd_mode, str) else ""
+                    await message.reply(f"Сейчас крутится бесконечный рандом{label}.", mention_author=False)
                 else:
                     await message.reply("В очереди пусто.", mention_author=False)
             else:
@@ -1786,8 +1908,24 @@ async def on_message(message: discord.Message):
                 if not sess:
                     return
 
-            music_random_mode[gid] = True
-            await message.reply("Врубаю бесконечный рандом — буду крутить, пока не напишешь «стоп музыку».", mention_author=False)
+            genre = _parse_random_genre(content_lower)
+            music_random_mode[gid] = genre if genre else True
+            music_queues[gid] = []
+
+            if genre:
+                first_track = await fetch_random_deezer_track(genre)
+                if first_track:
+                    music_queues[gid].append(first_track)
+                await message.reply(
+                    f"Врубаю бесконечный рандом — категория: **{genre}**. Пиши «стоп музыку», когда надоест.",
+                    mention_author=False,
+                )
+            else:
+                await message.reply(
+                    "Врубаю бесконечный рандом — буду крутить, пока не напишешь «стоп музыку».",
+                    mention_author=False,
+                )
+
             vc_obj = sess.get("vc")
             if vc_obj and vc_obj.is_connected() and not vc_obj.is_playing() and not music_current.get(gid):
                 await play_next_music(gid, message.channel)
@@ -1972,19 +2110,10 @@ async def on_message(message: discord.Message):
             extra_hint,
         )
 
-    say_matches = re.findall(r"\[SAY:\s*(.*?)\]", reply, flags=re.IGNORECASE | re.DOTALL)
     reply = re.sub(r"\[SAY:\s*.*?\]", "", reply, flags=re.IGNORECASE | re.DOTALL).strip()
 
-    if say_matches and is_dm and str(message.author.id) == str(MY_USER_ID):
-        target_ch = _find_main_channel()
-        if target_ch is not None:
-            for to_say in say_matches:
-                if to_say.strip():
-                    await target_ch.send(to_say.strip())
-                    server_feed.append(f"[#{target_ch.name}] Yumi: {to_say.strip()}")
-
     if not reply:
-        reply = "Сделано, закинула в чат."
+        reply = "Ага, поняла."
 
     for i in range(0, len(reply), 1950):
         await message.reply(reply[i : i + 1950], mention_author=False)
