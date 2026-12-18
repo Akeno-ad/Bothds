@@ -820,37 +820,40 @@ def _safe_remove_file(path: str):
             pass
 
 
-def _build_ydl_opts(download: bool) -> tuple:
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "ignoreerrors": False,
-        "remote_components": ["ejs:github"],
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["web_safari"],
-            }
-        },
-    }
-    if download:
-        opts["format"] = "bestaudio/best[acodec!=none]/18/94/93/b"
-    else:
-        opts["skip_download"] = True
-        opts["extract_flat"] = True
-
+def _prepare_cookiefile_copy() -> str:
     src_cookies = COOKIES_AUTH_FILE if os.path.exists(COOKIES_AUTH_FILE) else COOKIES_FILE
-    tmp_cookies = ""
-    if os.path.exists(src_cookies) and os.path.getsize(src_cookies) > 100:
-        try:
-            tmp_cookies = os.path.join(MUSIC_TMP_DIR, f"ck_{uuid.uuid4().hex}.txt")
-            with open(src_cookies, "rb") as rf, open(tmp_cookies, "wb") as wf:
-                wf.write(rf.read())
-            os.chmod(tmp_cookies, 0o600)
-            opts["cookiefile"] = tmp_cookies
-        except Exception:
-            tmp_cookies = ""
-            opts["cookiefile"] = src_cookies
+    if not (os.path.exists(src_cookies) and os.path.getsize(src_cookies) > 100):
+        return ""
+    try:
+        tmp_cookies = os.path.join(MUSIC_TMP_DIR, f"ck_{uuid.uuid4().hex}.txt")
+        with open(src_cookies, "rb") as rf, open(tmp_cookies, "wb") as wf:
+            wf.write(rf.read())
+        os.chmod(tmp_cookies, 0o600)
+        return tmp_cookies
+    except Exception:
+        return src_cookies
+
+
+def _build_ydl_opts(download: bool) -> tuple:
+    tmp_cookies = _prepare_cookiefile_copy()
+    if download:
+        opts = {
+            "format": "bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio/best",
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "ignoreerrors": False,
+        }
+    else:
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "extract_flat": True,
+            "noplaylist": True,
+        }
+    if tmp_cookies:
+        opts["cookiefile"] = tmp_cookies
     return opts, tmp_cookies
 
 
@@ -1113,7 +1116,8 @@ def _ydl_download_target_sync(target: str) -> str:
                 _safe_remove_file(os.path.join(MUSIC_TMP_DIR, fname))
         return ""
     finally:
-        _safe_remove_file(tmp_cookies)
+        if tmp_cookies and tmp_cookies.startswith(MUSIC_TMP_DIR):
+            _safe_remove_file(tmp_cookies)
 
 
 def _ydl_search_and_download_sync(search_query: str, match_text: str, expected_dur: int) -> tuple:
@@ -1127,7 +1131,8 @@ def _ydl_search_and_download_sync(search_query: str, match_text: str, expected_d
         print(f"[yt-dlp search err] {search_query}: {e}")
         return "", ""
     finally:
-        _safe_remove_file(tmp_cookies)
+        if tmp_cookies and tmp_cookies.startswith(MUSIC_TMP_DIR):
+            _safe_remove_file(tmp_cookies)
 
     entries = []
     if isinstance(info, dict):
@@ -1137,7 +1142,7 @@ def _ydl_search_and_download_sync(search_query: str, match_text: str, expected_d
             entries = [info]
 
     ranked = _rank_candidates(entries, match_text, expected_dur)
-    for cand in ranked[:2]:
+    for cand in ranked[:4]:
         url = cand.get("webpage_url") or cand.get("url") or ""
         if not url:
             continue
@@ -1199,6 +1204,12 @@ async def _download_audius_fallback(queries: list) -> tuple:
 async def prepare_audio_file(track: dict) -> str:
     loop = asyncio.get_running_loop()
 
+    if track.get("direct_url"):
+        dl_path = await loop.run_in_executor(None, _ydl_download_target_sync, track["direct_url"])
+        if dl_path:
+            track["source"] = "SoundCloud"
+            return dl_path
+
     canonical = (track.get("search_text") or track.get("title") or "").strip()
     raw_q = (track.get("raw_query") or canonical).strip()
     expected_dur = int(track.get("duration") or 0)
@@ -1215,11 +1226,17 @@ async def prepare_audio_file(track: dict) -> str:
         if q and q not in queries_to_try:
             queries_to_try.append(q)
 
-    # 1. Приоритет №1: YouTube Music
+    if not queries_to_try:
+        return ""
+
     for q_try in queries_to_try:
         dl_path, found_title = await loop.run_in_executor(
-            None, _ydl_search_and_download_sync, f"ytsearch5:{q_try}", q_try, expected_dur
+            None, _ydl_search_and_download_sync, f"ytsearch8:{q_try} official audio", q_try, expected_dur
         )
+        if not dl_path:
+            dl_path, found_title = await loop.run_in_executor(
+                None, _ydl_search_and_download_sync, f"ytsearch8:{q_try}", q_try, expected_dur
+            )
         if dl_path:
             if not track.get("source") or track.get("source") == "Поиск":
                 track["source"] = "YouTube Music"
@@ -1227,17 +1244,9 @@ async def prepare_audio_file(track: dict) -> str:
                 track["title"] = found_title
             return dl_path
 
-    # 2. Прямая ссылка SoundCloud — запасной вариант
-    if track.get("direct_url"):
-        dl_path = await loop.run_in_executor(None, _ydl_download_target_sync, track["direct_url"])
-        if dl_path:
-            track["source"] = "SoundCloud"
-            return dl_path
-
-    # 3. Поиск на SoundCloud
     for q_try in queries_to_try:
         dl_path, found_title = await loop.run_in_executor(
-            None, _ydl_search_and_download_sync, f"scsearch5:{q_try}", q_try, expected_dur
+            None, _ydl_search_and_download_sync, f"scsearch8:{q_try}", q_try, expected_dur
         )
         if dl_path:
             track["source"] = "SoundCloud"
@@ -1245,7 +1254,6 @@ async def prepare_audio_file(track: dict) -> str:
                 track["title"] = found_title
             return dl_path
 
-    # 4. Фолбэк на Audius
     aud_path, aud_title = await _download_audius_fallback(queries_to_try)
     if aud_path:
         track["source"] = "Audius"
