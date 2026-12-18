@@ -834,7 +834,7 @@ def _build_ydl_opts(download: bool) -> tuple:
         },
     }
     if download:
-        opts["format"] = "bestaudio/best"
+        opts["format"] = "bestaudio/best[acodec!=none]/18/94/93/b"
     else:
         opts["skip_download"] = True
         opts["extract_flat"] = True
