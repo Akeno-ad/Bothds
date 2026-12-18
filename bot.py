@@ -825,7 +825,7 @@ def _build_ydl_opts(download: bool) -> dict:
         },
     }
     if download:
-        opts["format"] = "bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio/best"
+        opts["format"] = "bestaudio/best"
     else:
         opts["skip_download"] = True
         opts["extract_flat"] = True
@@ -1122,7 +1122,7 @@ def _ydl_search_and_download_sync(search_query: str, match_text: str, expected_d
             entries = [info]
 
     ranked = _rank_candidates(entries, match_text, expected_dur)
-    for cand in ranked[:4]:
+    for cand in ranked[:2]:
         url = cand.get("webpage_url") or cand.get("url") or ""
         if not url:
             continue
@@ -1203,12 +1203,8 @@ async def prepare_audio_file(track: dict) -> str:
     # 1. Приоритет №1: YouTube Music
     for q_try in queries_to_try:
         dl_path, found_title = await loop.run_in_executor(
-            None, _ydl_search_and_download_sync, f"ytsearch8:{q_try} official audio", q_try, expected_dur
+            None, _ydl_search_and_download_sync, f"ytsearch5:{q_try}", q_try, expected_dur
         )
-        if not dl_path:
-            dl_path, found_title = await loop.run_in_executor(
-                None, _ydl_search_and_download_sync, f"ytsearch8:{q_try}", q_try, expected_dur
-            )
         if dl_path:
             if not track.get("source") or track.get("source") == "Поиск":
                 track["source"] = "YouTube Music"
@@ -1226,7 +1222,7 @@ async def prepare_audio_file(track: dict) -> str:
     # 3. Поиск на SoundCloud
     for q_try in queries_to_try:
         dl_path, found_title = await loop.run_in_executor(
-            None, _ydl_search_and_download_sync, f"scsearch8:{q_try}", q_try, expected_dur
+            None, _ydl_search_and_download_sync, f"scsearch5:{q_try}", q_try, expected_dur
         )
         if dl_path:
             track["source"] = "SoundCloud"
