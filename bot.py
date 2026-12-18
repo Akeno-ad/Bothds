@@ -811,24 +811,29 @@ def _parse_random_genre(text: str):
     return None
 
 
-YDL_SEARCH_OPTS = {
-    "quiet": True,
-    "no_warnings": True,
-    "skip_download": True,
-    "extract_flat": True,
-    "noplaylist": True,
-}
+def _build_ydl_opts(download: bool) -> dict:
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "ignoreerrors": False,
+        "remote_components": ["ejs:github"],
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["web_safari"],
+            }
+        },
+    }
+    if download:
+        opts["format"] = "bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio/best"
+    else:
+        opts["skip_download"] = True
+        opts["extract_flat"] = True
 
-YDL_DOWNLOAD_OPTS = {
-    "format": "bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio/best",
-    "quiet": True,
-    "no_warnings": True,
-    "noplaylist": True,
-    "ignoreerrors": False,
-}
-if os.path.exists(COOKIES_FILE):
-    YDL_SEARCH_OPTS["cookiefile"] = COOKIES_FILE
-    YDL_DOWNLOAD_OPTS["cookiefile"] = COOKIES_FILE
+    if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 100:
+        opts["cookiefile"] = COOKIES_FILE
+    return opts
+
 
 FFMPEG_FILE_OPTS = {
     "executable": FFMPEG_BIN,
@@ -1084,7 +1089,7 @@ def _ydl_download_target_sync(target: str) -> str:
         return ""
     file_id = f"tr_{uuid.uuid4().hex}"
     out_tmpl = os.path.join(MUSIC_TMP_DIR, f"{file_id}.%(ext)s")
-    opts = dict(YDL_DOWNLOAD_OPTS)
+    opts = _build_ydl_opts(download=True)
     opts["outtmpl"] = out_tmpl
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -1101,8 +1106,9 @@ def _ydl_download_target_sync(target: str) -> str:
 def _ydl_search_and_download_sync(search_query: str, match_text: str, expected_dur: int) -> tuple:
     if yt_dlp is None:
         return "", ""
+    opts = _build_ydl_opts(download=False)
     try:
-        with yt_dlp.YoutubeDL(YDL_SEARCH_OPTS) as ydl:
+        with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(search_query, download=False)
     except Exception as e:
         print(f"[yt-dlp search err] {search_query}: {e}")
@@ -1178,12 +1184,6 @@ async def _download_audius_fallback(queries: list) -> tuple:
 async def prepare_audio_file(track: dict) -> str:
     loop = asyncio.get_running_loop()
 
-    if track.get("direct_url"):
-        dl_path = await loop.run_in_executor(None, _ydl_download_target_sync, track["direct_url"])
-        if dl_path:
-            track["source"] = "SoundCloud"
-            return dl_path
-
     canonical = (track.get("search_text") or track.get("title") or "").strip()
     raw_q = (track.get("raw_query") or canonical).strip()
     expected_dur = int(track.get("duration") or 0)
@@ -1200,9 +1200,7 @@ async def prepare_audio_file(track: dict) -> str:
         if q and q not in queries_to_try:
             queries_to_try.append(q)
 
-    if not queries_to_try:
-        return ""
-
+    # 1. Приоритет №1: YouTube Music
     for q_try in queries_to_try:
         dl_path, found_title = await loop.run_in_executor(
             None, _ydl_search_and_download_sync, f"ytsearch8:{q_try} official audio", q_try, expected_dur
@@ -1218,6 +1216,14 @@ async def prepare_audio_file(track: dict) -> str:
                 track["title"] = found_title
             return dl_path
 
+    # 2. Прямая ссылка SoundCloud — запасной вариант
+    if track.get("direct_url"):
+        dl_path = await loop.run_in_executor(None, _ydl_download_target_sync, track["direct_url"])
+        if dl_path:
+            track["source"] = "SoundCloud"
+            return dl_path
+
+    # 3. Поиск на SoundCloud
     for q_try in queries_to_try:
         dl_path, found_title = await loop.run_in_executor(
             None, _ydl_search_and_download_sync, f"scsearch8:{q_try}", q_try, expected_dur
@@ -1228,6 +1234,7 @@ async def prepare_audio_file(track: dict) -> str:
                 track["title"] = found_title
             return dl_path
 
+    # 4. Фолбэк на Audius
     aud_path, aud_title = await _download_audius_fallback(queries_to_try)
     if aud_path:
         track["source"] = "Audius"
