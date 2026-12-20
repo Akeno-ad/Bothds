@@ -932,19 +932,56 @@ async def get_music_player(target_vc: discord.VoiceChannel) -> wavelink.Player:
 
 
 async def _search_lavalink_tracks(query: str):
-    if re.match(r"^https?://", query):
-        tracks = await wavelink.Playable.search(query)
-        if tracks:
-            return tracks
+    q = (query or "").strip()
+    if not q:
+        return None
 
-    for src in (None, wavelink.TrackSource.SoundCloud):
+    if re.match(r"^https?://", q):
         try:
-            tracks = await wavelink.Playable.search(query, source=src) if src else await wavelink.Playable.search(query)
+            tracks = await wavelink.Playable.search(q)
             if tracks:
                 return tracks
         except Exception as e:
-            print(f"[Lavalink search err] src={src} q={query}: {e}")
+            print(f"[Lavalink url err] q={q}: {e}")
+        return None
+
+    candidates = [
+        f"scsearch:{q}",
+        f"dzsearch:{q}",
+        f"spsearch:{q}",
+        f"ytsearch:{q}",
+    ]
+    for q_try in candidates:
+        try:
+            tracks = await wavelink.Playable.search(q_try)
+            if tracks:
+                return tracks
+        except Exception as e:
+            print(f"[Lavalink search err] q={q_try}: {e}")
     return None
+
+
+async def _start_wavelink_track(
+    player: wavelink.Player,
+    track: wavelink.Playable,
+    text_channel=None,
+    prefix: str = "Врубаю",
+):
+    try:
+        if player.paused:
+            await player.pause(False)
+        if getattr(player, "volume", 100) != 100:
+            await player.set_volume(100)
+        await player.play(track, volume=100)
+        if text_channel:
+            await text_channel.send(f"{prefix}: **{track.title}**")
+    except Exception as e:
+        print(f"[Lavalink play err] track={getattr(track, 'title', track)}: {e}")
+        if text_channel:
+            try:
+                await text_channel.send(f"Не смогла запустить **{getattr(track, 'title', 'трек')}**: `{e}`")
+            except Exception:
+                pass
 
 
 async def play_with_lavalink(
@@ -978,11 +1015,7 @@ async def play_with_lavalink(
 
     if not player.playing and not player.queue.is_empty:
         next_track = player.queue.get()
-        await player.play(next_track)
-        try:
-            await text_channel.send(f"Врубаю: **{next_track.title}**")
-        except Exception:
-            pass
+        await _start_wavelink_track(player, next_track, text_channel, prefix="Врубаю")
 
 
 @bot.event
@@ -990,6 +1023,27 @@ async def on_wavelink_node_ready(payload: wavelink.NodeReadyEventPayload):
     global lavalink_ready
     lavalink_ready = True
     print(f"[Lavalink] node ready: {payload.node.identifier} (session={payload.session_id})")
+
+
+@bot.event
+async def on_wavelink_track_start(payload: wavelink.TrackStartEventPayload):
+    p = payload.player
+    guild_id = p.guild.id if p and p.guild else "?"
+    print(f"[Lavalink start] guild={guild_id} track={payload.track.title} uri={payload.track.uri}")
+
+
+@bot.event
+async def on_wavelink_track_exception(payload: wavelink.TrackExceptionEventPayload):
+    p = payload.player
+    guild_id = p.guild.id if p and p.guild else "?"
+    print(f"[Lavalink exception] guild={guild_id} track={payload.track.title} err={payload.exception}")
+
+
+@bot.event
+async def on_wavelink_track_stuck(payload: wavelink.TrackStuckEventPayload):
+    p = payload.player
+    guild_id = p.guild.id if p and p.guild else "?"
+    print(f"[Lavalink stuck] guild={guild_id} track={payload.track.title} threshold={payload.threshold}")
 
 
 @bot.event
@@ -1005,12 +1059,7 @@ async def on_wavelink_track_end(payload: wavelink.TrackEndEventPayload):
 
     if not player.queue.is_empty:
         next_track = player.queue.get()
-        try:
-            await player.play(next_track)
-            if text_channel:
-                await text_channel.send(f"Врубаю: **{next_track.title}**")
-        except Exception as e:
-            print(f"[Lavalink next err] {e}")
+        await _start_wavelink_track(player, next_track, text_channel, prefix="Врубаю")
         return
 
     rnd_mode = music_random_mode.get(gid)
@@ -1022,14 +1071,9 @@ async def on_wavelink_track_end(payload: wavelink.TrackEndEventPayload):
             tracks = await _search_lavalink_tracks(q)
             if tracks:
                 pick = tracks[0] if not isinstance(tracks, wavelink.Playlist) else tracks.tracks[0]
-                try:
-                    await player.play(pick)
-                    if text_channel:
-                        src_label = rnd_track.get("source") or "Рандом"
-                        await text_channel.send(f"Врубаю ({src_label}): **{pick.title}**")
-                    return
-                except Exception as e:
-                    print(f"[Lavalink random play err] {e}")
+                src_label = rnd_track.get("source") or "Рандом"
+                await _start_wavelink_track(player, pick, text_channel, prefix=f"Врубаю ({src_label})")
+                return
         music_random_mode[gid] = False
 
 
@@ -1493,8 +1537,9 @@ async def on_message(message: discord.Message):
     is_dm = isinstance(message.channel, discord.DMChannel)
     is_mentioned = bot.user in message.mentions
     content_lower = (message.content or "").lower()
+    has_music_link = bool(SPOTIFY_RE.search(message.content or "") or SOUNDCLOUD_URL_RE.search(message.content or ""))
 
-    if is_dm or is_mentioned or "юми" in content_lower:
+    if is_dm or is_mentioned or "юми" in content_lower or has_music_link:
         if any(w in content_lower for w in ("скип", "дальше", "следующ")):
             target_vc = _get_author_voice_channel(message)
             gid = target_vc.guild.id if target_vc else (message.guild.id if message.guild else None)
@@ -1512,7 +1557,7 @@ async def on_message(message: discord.Message):
                 await message.reply("Сейчас ничего и не играет.", mention_author=False)
             return
 
-        if any(w in content_lower for w in ("очередь", "плейлист", "что играет")) and not SPOTIFY_RE.search(content_lower) and not SOUNDCLOUD_URL_RE.search(content_lower):
+        if any(w in content_lower for w in ("очередь", "плейлист", "что играет")) and not has_music_link:
             target_vc = _get_author_voice_channel(message)
             gid = target_vc.guild.id if target_vc else (message.guild.id if message.guild else None)
             player = _get_wavelink_player(gid) if gid else None
@@ -1577,7 +1622,6 @@ async def on_message(message: discord.Message):
             await play_with_lavalink(target_vc, query, message.channel, announce_added=False)
             return
 
-        has_music_link = bool(SPOTIFY_RE.search(message.content or "") or SOUNDCLOUD_URL_RE.search(message.content or ""))
         has_music_verb = any(
             re.search(rf"\b{w}\b", content_lower)
             for w in ("вруби", "включи", "поставь", "запусти", "сыграй")
