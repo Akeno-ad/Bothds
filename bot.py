@@ -160,8 +160,14 @@ MAIN_CHANNEL_ID = os.getenv("MAIN_CHANNEL_ID")
 PORT = int(os.getenv("PORT", 8100))
 HOST = os.getenv("IP", "0.0.0.0")
 
-LAVALINK_URI = os.getenv("LAVALINK_URI", "https://lavalink-v4.triniumhost.com:443")
-LAVALINK_PASSWORD = os.getenv("LAVALINK_PASSWORD", "free")
+LAVALINK_URI = os.getenv("LAVALINK_URI", "https://freelavalinkvinster.in:443")
+LAVALINK_PASSWORD = os.getenv("LAVALINK_PASSWORD", "youshallnotpass")
+
+FALLBACK_LAVALINK_NODES = (
+    ("https://freelavalinkvinster.in:443", "youshallnotpass"),
+    ("https://lavalinkv4.serenetia.com:443", "https://seretia.link/discord"),
+    ("https://lavalink-v4.triniumhost.com:443", "free"),
+)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MEMORY_FILE = os.path.join(BASE_DIR, "memory.json")
@@ -695,8 +701,8 @@ def start_web_server():
 lavalink_ready = False
 lavalink_init_lock = asyncio.Lock()
 
-music_random_mode = {}  # guild_id -> bool | str (None/False, True, или название жанра)
-music_channels = {}     # guild_id -> TextChannel/DMChannel
+music_random_mode = {}
+music_channels = {}
 
 SPOTIFY_RE = re.compile(
     r"https?://open\.spotify\.com/(?:intl-[a-z-]+/)?(track|album|playlist)/([A-Za-z0-9]+)"
@@ -884,14 +890,20 @@ async def init_lavalink() -> bool:
         if await _has_connected_lavalink_node():
             lavalink_ready = True
             return True
-        if not LAVALINK_URI or not LAVALINK_PASSWORD:
-            print("[Lavalink] Не заданы LAVALINK_URI или LAVALINK_PASSWORD")
-            return False
+
+        candidates = []
+        if LAVALINK_URI and LAVALINK_PASSWORD:
+            candidates.append((LAVALINK_URI.strip(), LAVALINK_PASSWORD.strip()))
+        for uri, pwd in FALLBACK_LAVALINK_NODES:
+            pair = (uri.strip(), pwd.strip())
+            if pair not in candidates:
+                candidates.append(pair)
+
+        nodes = [wavelink.Node(uri=uri, password=pwd) for uri, pwd in candidates]
         try:
-            node = wavelink.Node(uri=LAVALINK_URI, password=LAVALINK_PASSWORD)
-            await wavelink.Pool.connect(nodes=[node], client=bot)
+            await wavelink.Pool.connect(nodes=nodes, client=bot)
             lavalink_ready = await _has_connected_lavalink_node()
-            print(f"[Lavalink] пул инициализирован для {LAVALINK_URI} (connected={lavalink_ready})")
+            print(f"[Lavalink] пул инициализирован ({len(nodes)} нод, connected={lavalink_ready})")
             return True
         except Exception as e:
             lavalink_ready = False
@@ -1062,6 +1074,16 @@ async def on_wavelink_track_exception(payload: wavelink.TrackExceptionEventPaylo
     p = payload.player
     guild_id = p.guild.id if p and p.guild else "?"
     print(f"[Lavalink exception] guild={guild_id} track={payload.track.title} err={payload.exception}")
+    if p and p.connected:
+        text_channel = music_channels.get(p.guild.id) if p.guild else None
+        if not p.queue.is_empty:
+            next_track = p.queue.get()
+            await _start_wavelink_track(p, next_track, text_channel, prefix="Скипнула битый, врубаю")
+        else:
+            try:
+                await p.stop()
+            except Exception:
+                pass
 
 
 @bot.event
@@ -1103,7 +1125,6 @@ async def on_wavelink_track_end(payload: wavelink.TrackEndEventPayload):
 
 
 def _decrypt_rtp_payload(conn, raw_packet: bytes):
-    """Снимает транспортное шифрование Discord (aead_xchacha20_poly1305_rtpsize / xsalsa20) и возвращает (ssrc, opus_bytes)."""
     if len(raw_packet) < 16:
         return None, None
     if 72 <= (raw_packet[1] & 0x7F) <= 76:
