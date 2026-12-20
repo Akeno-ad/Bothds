@@ -697,7 +697,7 @@ def start_web_server():
     server.serve_forever()
 
 
-# --- МУЗЫКАЛЬНЫЙ МОДУЛЬ (WAVELINK / LAVALINK v4 + БЕСКОНЕЧНЫЙ РАНДОМ ПО ЖАНРАМ) ---
+# --- МУЗЫКАЛЬНЫЙ МОДУЛЬ (WAVELINK / LAVALINK v4 + SPOTIFY EMBED + БЕСКОНЕЧНЫЙ РАНДОМ) ---
 lavalink_ready = False
 lavalink_init_lock = asyncio.Lock()
 
@@ -708,6 +708,9 @@ SPOTIFY_RE = re.compile(
     r"https?://open\.spotify\.com/(?:intl-[a-z-]+/)?(track|album|playlist)/([A-Za-z0-9]+)"
 )
 SOUNDCLOUD_URL_RE = re.compile(r"https?://(?:on\.)?soundcloud\.com/\S+")
+NEXT_DATA_RE = re.compile(
+    r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', re.S
+)
 
 RANDOM_SEEDS = (
     "rock", "pop", "classic", "love", "night", "fire", "rain", "star", "dream",
@@ -784,6 +787,62 @@ def _extract_music_query(text: str) -> str:
         flags=re.IGNORECASE,
     )
     return re.sub(r"\s+", " ", cleaned).strip(" ,.-!?")
+
+
+async def parse_spotify_tracks(url: str) -> list:
+    match = SPOTIFY_RE.search(url or "")
+    if not match:
+        return []
+    kind, item_id = match.groups()
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    embed_url = f"https://open.spotify.com/embed/{kind}/{item_id}"
+    titles = []
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(embed_url, headers=headers, timeout=aiohttp.ClientTimeout(total=12)) as resp:
+                html = await resp.text() if resp.status == 200 else ""
+
+            m = NEXT_DATA_RE.search(html) if html else None
+            if m:
+                raw = json.loads(m.group(1))
+                entity = (
+                    raw.get("props", {})
+                    .get("pageProps", {})
+                    .get("state", {})
+                    .get("data", {})
+                    .get("entity", {})
+                )
+                if kind == "track":
+                    name = (entity.get("name") or "").strip()
+                    artists = ", ".join(
+                        a.get("name", "") for a in (entity.get("artists") or []) if a.get("name")
+                    )
+                    full = f"{artists} - {name}".strip(" -")
+                    if full:
+                        titles.append(full)
+                else:
+                    for item in (entity.get("trackList") or []):
+                        title = (item.get("title") or "").strip()
+                        artist = (item.get("subtitle") or "").strip()
+                        full = f"{artist} - {title}".strip(" -")
+                        if full:
+                            titles.append(full)
+    except Exception as e:
+        print(f"[Spotify parse err] {e}")
+
+    seen = set()
+    uniq = []
+    for t in titles:
+        k = t.lower()
+        if k not in seen:
+            seen.add(k)
+            uniq.append(t)
+    return uniq[:50]
 
 
 async def _lookup_deezer_metadata(query: str) -> tuple:
@@ -1682,6 +1741,41 @@ async def on_message(message: discord.Message):
             music_query = _extract_music_query(message.content or "")
             if not music_query:
                 await message.reply("Кинь ссылку на Spotify / SoundCloud или напиши название трека.", mention_author=False)
+                return
+
+            if "open.spotify.com" in music_query:
+                sp_titles = await parse_spotify_tracks(music_query)
+                if not sp_titles:
+                    await message.reply(
+                        "Не смогла вытащить треки из этого плейлиста Spotify (проверь, что он открытый).",
+                        mention_author=False,
+                    )
+                    return
+
+                await message.reply(
+                    f"Вытащила **{len(sp_titles)}** трек(ов) из спотика, врубаю первый и подкидываю остальные.",
+                    mention_author=False,
+                )
+                await play_with_lavalink(target_vc, sp_titles[0], message.channel, announce_added=False)
+
+                async def _fill_spotify_queue(rest: list):
+                    if not await wait_for_lavalink_node(timeout=10.0):
+                        return
+                    player = _get_wavelink_player(target_vc.guild.id)
+                    if not player:
+                        return
+                    for q_item in rest:
+                        try:
+                            found = await _search_lavalink_tracks(q_item)
+                            if found:
+                                tr = found[0] if not isinstance(found, wavelink.Playlist) else found.tracks[0]
+                                await player.queue.put_wait(tr)
+                        except Exception as e:
+                            print(f"[Spotify queue err] {q_item}: {e}")
+                        await asyncio.sleep(0.15)
+
+                if len(sp_titles) > 1:
+                    bot.loop.create_task(_fill_spotify_queue(sp_titles[1:]))
                 return
 
             if not re.match(r"^https?://", music_query):
