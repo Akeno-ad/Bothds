@@ -24,6 +24,7 @@ import aiohttp
 import discord
 import discord.gateway as _dgw
 import nacl.secret
+import wavelink
 from gtts import gTTS
 
 print = functools.partial(print, flush=True)
@@ -40,11 +41,6 @@ try:
     import davey
 except Exception:
     davey = None
-
-try:
-    import yt_dlp
-except Exception:
-    yt_dlp = None
 
 # Глобальная таблица SSRC -> Discord User ID (заполняется из op=5 SPEAKING)
 GLOBAL_SSRC_TO_USER = {}
@@ -164,12 +160,11 @@ MAIN_CHANNEL_ID = os.getenv("MAIN_CHANNEL_ID")
 PORT = int(os.getenv("PORT", 8100))
 HOST = os.getenv("IP", "0.0.0.0")
 
+LAVALINK_URI = os.getenv("LAVALINK_URI", "https://lavalink-v4.triniumhost.com:443")
+LAVALINK_PASSWORD = os.getenv("LAVALINK_PASSWORD", "free")
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MEMORY_FILE = os.path.join(BASE_DIR, "memory.json")
-COOKIES_FILE = os.path.join(BASE_DIR, "cookies.txt")
-COOKIES_AUTH_FILE = os.path.join(BASE_DIR, "cookies_auth.txt")
-MUSIC_TMP_DIR = os.path.join(tempfile.gettempdir(), "yumi_music")
-os.makedirs(MUSIC_TMP_DIR, exist_ok=True)
 
 FFMPEG_BIN = os.path.expanduser("~/.local/bin/ffmpeg")
 if not os.path.exists(FFMPEG_BIN):
@@ -574,6 +569,9 @@ async def speak_in_vc(vc: discord.VoiceClient, text: str, voice_lock: asyncio.Lo
             if vc.is_playing():
                 vc.stop()
 
+            if not vc.is_connected():
+                return
+
             source = discord.FFmpegPCMAudio(tmp_mp3, executable=FFMPEG_BIN)
             vc.play(source, after=_after)
             await asyncio.wait_for(done_event.wait(), timeout=35)
@@ -654,6 +652,9 @@ async def play_jazz_in_vc(vc: discord.VoiceClient, voice_lock: asyncio.Lock, ses
             if vc.is_playing():
                 vc.stop()
 
+            if not vc.is_connected():
+                return
+
             source = discord.FFmpegPCMAudio(tmp_wav, executable=FFMPEG_BIN)
             vc.play(source, after=_after)
             await asyncio.wait_for(done_event.wait(), timeout=10)
@@ -690,12 +691,12 @@ def start_web_server():
     server.serve_forever()
 
 
-# --- МУЗЫКАЛЬНЫЙ МОДУЛЬ (SPOTIFY / YT / SOUNDCLOUD / AUDIUS + БЕСКОНЕЧНЫЙ РАНДОМ ПО ЖАНРАМ) ---
-music_queues = {}       # guild_id -> list[dict]
-music_current = {}      # guild_id -> dict | None
+# --- МУЗЫКАЛЬНЫЙ МОДУЛЬ (WAVELINK / LAVALINK v4 + БЕСКОНЕЧНЫЙ РАНДОМ ПО ЖАНРАМ) ---
+lavalink_ready = False
+lavalink_init_lock = asyncio.Lock()
+
 music_random_mode = {}  # guild_id -> bool | str (None/False, True, или название жанра)
 music_channels = {}     # guild_id -> TextChannel/DMChannel
-music_locks = {}        # guild_id -> asyncio.Lock
 
 SPOTIFY_RE = re.compile(
     r"https?://open\.spotify\.com/(?:intl-[a-z-]+/)?(track|album|playlist)/([A-Za-z0-9]+)"
@@ -703,11 +704,6 @@ SPOTIFY_RE = re.compile(
 SOUNDCLOUD_URL_RE = re.compile(r"https?://(?:on\.)?soundcloud\.com/\S+")
 NEXT_DATA_RE = re.compile(
     r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', re.S
-)
-
-BANNED_MODIFIERS = (
-    "cover", "karaoke", "instrumental", "8d", "nightcore", "slowed",
-    "sped up", "reverb", "live", "concert", "tour", "world wide", "paris", "acoustic"
 )
 
 RANDOM_SEEDS = (
@@ -742,7 +738,6 @@ RANDOM_GENRE_ALIASES = {
     "печаль": "грустная",
     "меланхол": "грустная",
     "метал": "металл",
-    "металл": "металл",
     "тяжел": "металл",
     "поп": "поп",
     "попса": "поп",
@@ -764,68 +759,6 @@ def _parse_random_genre(text: str):
         if re.search(rf"(?<!\w){re.escape(alias)}", low):
             return canon
     return None
-
-
-def _safe_remove_file(path: str):
-    if path and os.path.exists(path):
-        try:
-            os.remove(path)
-        except Exception:
-            pass
-
-
-def _prepare_cookiefile_copy() -> str:
-    src_cookies = COOKIES_AUTH_FILE if os.path.exists(COOKIES_AUTH_FILE) else COOKIES_FILE
-    if not (os.path.exists(src_cookies) and os.path.getsize(src_cookies) > 100):
-        return ""
-    try:
-        tmp_cookies = os.path.join(MUSIC_TMP_DIR, f"ck_{uuid.uuid4().hex}.txt")
-        with open(src_cookies, "rb") as rf, open(tmp_cookies, "wb") as wf:
-            wf.write(rf.read())
-        os.chmod(tmp_cookies, 0o600)
-        return tmp_cookies
-    except Exception:
-        return src_cookies
-
-
-def _build_ydl_opts(download: bool, fmt: str = "bestaudio*/best") -> tuple:
-    tmp_cookies = _prepare_cookiefile_copy()
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "ignoreerrors": False,
-        "remote_components": ["ejs:github"],
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["web_safari"],
-            }
-        },
-    }
-    if download:
-        if fmt:
-            opts["format"] = fmt
-    else:
-        opts["skip_download"] = True
-        opts["extract_flat"] = True
-    if tmp_cookies:
-        opts["cookiefile"] = tmp_cookies
-    return opts, tmp_cookies
-
-
-FFMPEG_FILE_OPTS = {
-    "executable": FFMPEG_BIN,
-    "before_options": "-nostdin",
-    "options": "-vn -ac 2 -ar 48000 -af aresample=resampler=soxr -loglevel error",
-}
-
-
-def _get_music_lock(guild_id: int) -> asyncio.Lock:
-    lock = music_locks.get(guild_id)
-    if lock is None:
-        lock = asyncio.Lock()
-        music_locks[guild_id] = lock
-    return lock
 
 
 def _normalize_query(text: str) -> str:
@@ -875,85 +808,6 @@ async def _lookup_deezer_metadata(query: str) -> tuple:
         return query, 0
 
 
-async def parse_spotify_tracks(url: str) -> list:
-    match = SPOTIFY_RE.search(url)
-    if not match:
-        return []
-    kind, item_id = match.groups()
-
-    pt_match = re.search(r"[?&]pt=([A-Za-z0-9_-]+)", url)
-    pt_suffix = f"?pt={pt_match.group(1)}" if pt_match else ""
-
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Accept-Language": "en-US,en;q=0.9",
-    }
-
-    tracks = []
-    embed_url = f"https://open.spotify.com/embed/{kind}/{item_id}{pt_suffix}"
-
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(embed_url, headers=headers, timeout=aiohttp.ClientTimeout(total=12)) as resp:
-                html = await resp.text() if resp.status == 200 else ""
-
-            data_match = NEXT_DATA_RE.search(html) if html else None
-            if data_match:
-                raw = json.loads(data_match.group(1))
-                entity = (
-                    raw.get("props", {})
-                    .get("pageProps", {})
-                    .get("state", {})
-                    .get("data", {})
-                    .get("entity", {})
-                )
-                if kind == "track":
-                    title = entity.get("name") or entity.get("title")
-                    artists = ", ".join(a["name"] for a in entity.get("artists", []) if "name" in a)
-                    dur_raw = entity.get("duration") or entity.get("duration_ms") or 0
-                    duration_sec = int(dur_raw) // 1000 if int(dur_raw) > 1000 else int(dur_raw)
-                    full_name = f"{artists} - {title}".strip(" -")
-                    if full_name:
-                        tracks.append({
-                            "title": full_name,
-                            "search_text": _normalize_query(full_name),
-                            "raw_query": _normalize_query(full_name),
-                            "duration": duration_sec,
-                            "source": "Spotify",
-                        })
-                else:
-                    for item in entity.get("trackList", []):
-                        title = item.get("title")
-                        artist = item.get("subtitle", "")
-                        dur_raw = item.get("duration") or item.get("duration_ms") or 0
-                        duration_sec = int(dur_raw) // 1000 if int(dur_raw) > 1000 else int(dur_raw)
-                        full_name = f"{artist} - {title}".strip(" -")
-                        if full_name:
-                            tracks.append({
-                                "title": full_name,
-                                "search_text": _normalize_query(full_name),
-                                "raw_query": _normalize_query(full_name),
-                                "duration": duration_sec,
-                                "source": "Spotify",
-                            })
-
-            if not tracks:
-                page_url = f"https://open.spotify.com/{kind}/{item_id}{pt_suffix}"
-                async with session.get(page_url, headers=headers, timeout=aiohttp.ClientTimeout(total=12)) as resp2:
-                    if resp2.status == 200:
-                        html2 = await resp2.text()
-                        for m in re.finditer(r'<meta property="music:song" content="https://open\.spotify\.com/track/([A-Za-z0-9]+)"', html2):
-                            tr_id = m.group(1)
-                            sub_tracks = await parse_spotify_tracks(f"https://open.spotify.com/track/{tr_id}")
-                            tracks.extend(sub_tracks)
-                            if len(tracks) >= 40:
-                                break
-    except Exception as e:
-        print(f"[Spotify parse error] {e}")
-
-    return tracks
-
-
 async def fetch_random_deezer_track(genre: str = None) -> dict:
     if genre and genre in RANDOM_GENRE_SEEDS:
         seed = random.choice(RANDOM_GENRE_SEEDS[genre])
@@ -987,8 +841,6 @@ async def fetch_random_deezer_track(genre: str = None) -> dict:
         return {
             "title": full_name,
             "search_text": _normalize_query(full_name),
-            "raw_query": _normalize_query(full_name),
-            "duration": int(pick.get("duration") or 0),
             "source": src_label,
         }
     except Exception as e:
@@ -996,231 +848,157 @@ async def fetch_random_deezer_track(genre: str = None) -> dict:
         return {}
 
 
-def _rank_candidates(entries: list, query_text: str, expected_duration: int = 0) -> list:
-    q_low = query_text.lower()
-    words = [w for w in re.findall(r"[a-zа-яё0-9]{3,}", q_low)]
-    artist_word = words[0] if words else ""
-    allow_banned = any(b in q_low for b in BANNED_MODIFIERS)
-
-    filtered = []
-    for e in entries:
-        if not isinstance(e, dict):
-            continue
-        title_l = str(e.get("title") or "").lower()
-        uploader_l = str(e.get("uploader") or e.get("channel") or "").lower()
-        blob = f"{title_l} {uploader_l}"
-
-        if not allow_banned and any(b in blob for b in BANNED_MODIFIERS):
-            continue
-
-        dur = e.get("duration")
-        if expected_duration and isinstance(dur, (int, float)) and dur > 0:
-            if abs(int(dur) - expected_duration) > 35:
-                continue
-
-        filtered.append(e)
-
-    if not filtered:
-        filtered = [
-            e for e in entries if isinstance(e, dict)
-            and (allow_banned or not any(b in str(e.get("title") or "").lower() for b in BANNED_MODIFIERS))
-        ]
-
-    pool = filtered if filtered else [e for e in entries if isinstance(e, dict)]
-
-    def _score(e: dict) -> tuple:
-        title_l = str(e.get("title") or "").lower()
-        uploader_l = str(e.get("uploader") or e.get("channel") or "").lower()
-        blob = f"{title_l} {uploader_l}"
-        has_artist = 0 if (artist_word and artist_word in blob) else 1
-        hits = sum(1 for w in words if w in blob)
-        is_topic = 0 if (" - topic" in uploader_l or "official audio" in title_l) else 1
-        dur_diff = 0
-        dur = e.get("duration")
-        if expected_duration and isinstance(dur, (int, float)) and dur > 0:
-            dur_diff = abs(int(dur) - expected_duration)
-        return (has_artist, is_topic, -hits, dur_diff)
-
-    return sorted(pool, key=_score)
-
-
-def _find_downloaded_file(prefix: str) -> str:
-    for fname in os.listdir(MUSIC_TMP_DIR):
-        if fname.startswith(prefix) and not fname.endswith(".part"):
-            full = os.path.join(MUSIC_TMP_DIR, fname)
-            if os.path.isfile(full) and os.path.getsize(full) > 1024:
-                return full
-    return ""
-
-
-def _ydl_download_target_sync(target: str) -> str:
-    if yt_dlp is None:
-        return ""
-    file_id = f"tr_{uuid.uuid4().hex}"
-    out_tmpl = os.path.join(MUSIC_TMP_DIR, f"{file_id}.%(ext)s")
-
-    for fmt in ("bestaudio*/best", ""):
-        opts, tmp_cookies = _build_ydl_opts(download=True, fmt=fmt)
-        opts["outtmpl"] = out_tmpl
+async def init_lavalink() -> bool:
+    global lavalink_ready
+    async with lavalink_init_lock:
+        if lavalink_ready and wavelink.Pool.nodes:
+            return True
+        if not LAVALINK_URI or not LAVALINK_PASSWORD:
+            print("[Lavalink] Не заданы LAVALINK_URI или LAVALINK_PASSWORD")
+            return False
         try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.download([target])
-            found = _find_downloaded_file(file_id)
-            if found:
-                return found
+            node = wavelink.Node(uri=LAVALINK_URI, password=LAVALINK_PASSWORD)
+            await wavelink.Pool.connect(nodes=[node], client=bot)
+            lavalink_ready = True
+            print(f"[Lavalink] подключено к {LAVALINK_URI}")
+            return True
         except Exception as e:
-            print(f"[yt-dlp dl err] {target} (fmt={fmt or 'default'}): {e}")
-            for fname in os.listdir(MUSIC_TMP_DIR):
-                if fname.startswith(file_id):
-                    _safe_remove_file(os.path.join(MUSIC_TMP_DIR, fname))
-        finally:
-            if tmp_cookies and tmp_cookies.startswith(MUSIC_TMP_DIR):
-                _safe_remove_file(tmp_cookies)
-
-    return ""
+            lavalink_ready = False
+            print(f"[Lavalink] ошибка подключения: {e}")
+            return False
 
 
-def _ydl_search_and_download_sync(search_query: str, match_text: str, expected_dur: int) -> tuple:
-    if yt_dlp is None:
-        return "", ""
-    opts, tmp_cookies = _build_ydl_opts(download=False)
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(search_query, download=False)
-    except Exception as e:
-        print(f"[yt-dlp search err] {search_query}: {e}")
-        return "", ""
-    finally:
-        if tmp_cookies and tmp_cookies.startswith(MUSIC_TMP_DIR):
-            _safe_remove_file(tmp_cookies)
-
-    entries = []
-    if isinstance(info, dict):
-        if isinstance(info.get("entries"), list):
-            entries = [x for x in info["entries"] if isinstance(x, dict)]
-        elif info.get("url") or info.get("webpage_url"):
-            entries = [info]
-
-    ranked = _rank_candidates(entries, match_text, expected_dur)
-    for cand in ranked[:2]:
-        url = cand.get("webpage_url") or cand.get("url") or ""
-        if not url:
-            continue
-        if not url.startswith(("http://", "https://")) and cand.get("id"):
-            if search_query.startswith("scsearch"):
-                continue
-            url = f"https://www.youtube.com/watch?v={cand['id']}"
-        dl_path = _ydl_download_target_sync(url)
-        if dl_path:
-            title_found = str(cand.get("title") or match_text).strip()
-            return dl_path, title_found
-
-    return "", ""
+def _get_wavelink_player(guild_id: int):
+    guild = bot.get_guild(guild_id)
+    vc = guild.voice_client if guild else None
+    if isinstance(vc, wavelink.Player) and vc.connected:
+        return vc
+    return None
 
 
-async def _download_audius_fallback(queries: list) -> tuple:
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get("https://api.audius.co", timeout=aiohttp.ClientTimeout(total=6)) as r_host:
-                host_data = await r_host.json(content_type=None)
-            hosts = host_data.get("data") or []
-            if not hosts:
-                return "", ""
-            base_host = random.choice(hosts[:5]).rstrip("/")
+async def get_music_player(target_vc: discord.VoiceChannel) -> wavelink.Player:
+    gid = target_vc.guild.id
+    if gid in voice_sessions:
+        await _cleanup_voice_session(gid)
 
-            for q in queries:
-                async with session.get(
-                    f"{base_host}/v1/tracks/search",
-                    params={"query": q, "app_name": "YumiBot"},
-                    timeout=aiohttp.ClientTimeout(total=8),
-                ) as r_tr:
-                    if r_tr.status != 200:
-                        continue
-                    tr_data = await r_tr.json(content_type=None)
-                candidates = tr_data.get("data") or []
-                if not candidates:
-                    continue
-                pick = candidates[0]
-                track_id = pick.get("id")
-                if not track_id:
-                    continue
-                stream_url = f"{base_host}/v1/tracks/{track_id}/stream?app_name=YumiBot"
-                out_path = os.path.join(MUSIC_TMP_DIR, f"aud_{uuid.uuid4().hex}.mp3")
-                async with session.get(stream_url, timeout=aiohttp.ClientTimeout(total=20)) as r_st:
-                    if r_st.status == 200:
-                        content = await r_st.read()
-                        if len(content) > 1024:
-                            with open(out_path, "wb") as f:
-                                f.write(content)
-                            user_name = ((pick.get("user") or {}).get("name") or "").strip()
-                            title_tr = str(pick.get("title") or q).strip()
-                            label = f"{user_name} - {title_tr}".strip(" -")
-                            return out_path, label
-    except Exception as e:
-        print(f"[Audius fallback err] {e}")
-    return "", ""
+    vc = target_vc.guild.voice_client
+    if isinstance(vc, wavelink.Player) and vc.connected:
+        if vc.channel and vc.channel.id != target_vc.id:
+            await vc.move_to(target_vc)
+        return vc
+
+    if vc is not None:
+        try:
+            await vc.disconnect(force=True)
+        except Exception:
+            pass
+        await asyncio.sleep(0.25)
+
+    player: wavelink.Player = await target_vc.connect(cls=wavelink.Player, self_deaf=True)
+    player.autoplay = wavelink.AutoPlayMode.disabled
+    return player
 
 
-async def prepare_audio_file(track: dict) -> str:
-    loop = asyncio.get_running_loop()
+async def _search_lavalink_tracks(query: str):
+    if re.match(r"^https?://", query):
+        tracks = await wavelink.Playable.search(query)
+        if tracks:
+            return tracks
 
-    if track.get("direct_url"):
-        dl_path = await loop.run_in_executor(None, _ydl_download_target_sync, track["direct_url"])
-        if dl_path:
-            track["source"] = "SoundCloud"
-            return dl_path
+    for src in (None, wavelink.TrackSource.SoundCloud):
+        try:
+            tracks = await wavelink.Playable.search(query, source=src) if src else await wavelink.Playable.search(query)
+            if tracks:
+                return tracks
+        except Exception as e:
+            print(f"[Lavalink search err] src={src} q={query}: {e}")
+    return None
 
-    canonical = (track.get("search_text") or track.get("title") or "").strip()
-    raw_q = (track.get("raw_query") or canonical).strip()
-    expected_dur = int(track.get("duration") or 0)
 
-    clean_search = re.sub(
-        r"\(.*?remaster.*?\)|\[.*?remaster.*?\]|remastered\s*\d*",
-        "",
-        canonical,
-        flags=re.IGNORECASE,
-    ).strip()
+async def play_with_lavalink(
+    target_vc: discord.VoiceChannel,
+    query: str,
+    text_channel: discord.abc.Messageable,
+    announce_added: bool = True,
+):
+    gid = target_vc.guild.id
+    music_channels[gid] = text_channel
 
-    queries_to_try = []
-    for q in (canonical, clean_search, raw_q):
-        if q and q not in queries_to_try:
-            queries_to_try.append(q)
+    if not await init_lavalink():
+        await text_channel.send("Музыкальный сервер (Lavalink) сейчас недоступен, попробуй позже.")
+        return
 
-    if not queries_to_try:
-        return ""
+    player = await get_music_player(target_vc)
+    tracks = await _search_lavalink_tracks(query)
+    if not tracks:
+        await text_channel.send(f"Не нашла трек по запросу: **{query}**")
+        return
 
-    for q_try in queries_to_try:
-        dl_path, found_title = await loop.run_in_executor(
-            None, _ydl_search_and_download_sync, f"ytsearch4:{q_try} official audio", q_try, expected_dur
-        )
-        if not dl_path:
-            dl_path, found_title = await loop.run_in_executor(
-                None, _ydl_search_and_download_sync, f"ytsearch4:{q_try}", q_try, expected_dur
-            )
-        if dl_path:
-            track["source"] = "YouTube Music"
-            if found_title and not track.get("title"):
-                track["title"] = found_title
-            return dl_path
+    if isinstance(tracks, wavelink.Playlist):
+        added = await player.queue.put_wait(tracks)
+        if announce_added:
+            await text_channel.send(f"Закинула плейлист **{tracks.name}** ({added} трек(ов)).")
+    else:
+        track = tracks[0]
+        await player.queue.put_wait(track)
+        if announce_added:
+            await text_channel.send(f"Добавила в очередь: **{track.title}**")
 
-    for q_try in queries_to_try:
-        dl_path, found_title = await loop.run_in_executor(
-            None, _ydl_search_and_download_sync, f"scsearch3:{q_try}", q_try, expected_dur
-        )
-        if dl_path:
-            track["source"] = "SoundCloud"
-            if found_title and not track.get("title"):
-                track["title"] = found_title
-            return dl_path
+    if not player.playing and not player.queue.is_empty:
+        next_track = player.queue.get()
+        await player.play(next_track)
+        try:
+            await text_channel.send(f"Врубаю: **{next_track.title}**")
+        except Exception:
+            pass
 
-    aud_path, aud_title = await _download_audius_fallback(queries_to_try)
-    if aud_path:
-        track["source"] = "Audius"
-        if aud_title and not track.get("title"):
-            track["title"] = aud_title
-        return aud_path
 
-    return ""
+@bot.event
+async def on_wavelink_node_ready(payload: wavelink.NodeReadyEventPayload):
+    global lavalink_ready
+    lavalink_ready = True
+    print(f"[Lavalink] node ready: {payload.node.identifier} (session={payload.session_id})")
+
+
+@bot.event
+async def on_wavelink_track_end(payload: wavelink.TrackEndEventPayload):
+    player = payload.player
+    if not player or not player.guild:
+        return
+    gid = player.guild.id
+    text_channel = music_channels.get(gid)
+
+    if not player.connected:
+        return
+
+    if not player.queue.is_empty:
+        next_track = player.queue.get()
+        try:
+            await player.play(next_track)
+            if text_channel:
+                await text_channel.send(f"Врубаю: **{next_track.title}**")
+        except Exception as e:
+            print(f"[Lavalink next err] {e}")
+        return
+
+    rnd_mode = music_random_mode.get(gid)
+    if rnd_mode:
+        genre = rnd_mode if isinstance(rnd_mode, str) else None
+        rnd_track = await fetch_random_deezer_track(genre)
+        q = (rnd_track or {}).get("search_text")
+        if q:
+            tracks = await _search_lavalink_tracks(q)
+            if tracks:
+                pick = tracks[0] if not isinstance(tracks, wavelink.Playlist) else tracks.tracks[0]
+                try:
+                    await player.play(pick)
+                    if text_channel:
+                        src_label = rnd_track.get("source") or "Рандом"
+                        await text_channel.send(f"Врубаю ({src_label}): **{pick.title}**")
+                    return
+                except Exception as e:
+                    print(f"[Lavalink random play err] {e}")
+        music_random_mode[gid] = False
 
 
 intents = discord.Intents.default()
@@ -1359,91 +1137,11 @@ def _make_socket_callback(session: dict):
     return _on_udp_packet
 
 
-async def play_next_music(guild_id: int, text_channel: discord.abc.Messageable = None):
-    lock = _get_music_lock(guild_id)
-    async with lock:
-        if text_channel is not None:
-            music_channels[guild_id] = text_channel
-        else:
-            text_channel = music_channels.get(guild_id)
-
-        session = voice_sessions.get(guild_id)
-        vc = session.get("vc") if session else None
-        if vc is None or not vc.is_connected():
-            music_current[guild_id] = None
-            return
-
-        queue = music_queues.setdefault(guild_id, [])
-        if not queue:
-            rnd_mode = music_random_mode.get(guild_id)
-            if rnd_mode:
-                genre = rnd_mode if isinstance(rnd_mode, str) else None
-                rnd_track = await fetch_random_deezer_track(genre)
-                if rnd_track:
-                    queue.append(rnd_track)
-                else:
-                    music_random_mode[guild_id] = False
-                    music_current[guild_id] = None
-                    return
-            else:
-                music_current[guild_id] = None
-                if text_channel:
-                    try:
-                        await text_channel.send("Очередь закончилась.")
-                    except Exception:
-                        pass
-                return
-
-        next_track = queue.pop(0)
-        file_path = await prepare_audio_file(next_track)
-        if not file_path:
-            if text_channel:
-                try:
-                    await text_channel.send(f"Не смогла найти/скачать: **{next_track.get('title') or 'трек'}**, пробую дальше...")
-                except Exception:
-                    pass
-            bot.loop.create_task(play_next_music(guild_id, text_channel))
-            return
-
-        next_track["file_path"] = file_path
-        music_current[guild_id] = next_track
-
-        await _wait_until_can_encrypt(vc, max_wait=2.5)
-
-        def _after_track(err):
-            if err:
-                print(f"[Music play err] {err}")
-            _safe_remove_file(file_path)
-            if music_current.get(guild_id) is next_track:
-                music_current[guild_id] = None
-            fut = asyncio.run_coroutine_threadsafe(play_next_music(guild_id, text_channel), bot.loop)
-            try:
-                fut.result(timeout=2)
-            except Exception:
-                pass
-
-        if vc.is_playing():
-            vc.stop()
-
-        source = discord.FFmpegPCMAudio(file_path, **FFMPEG_FILE_OPTS)
-        vc.play(source, after=_after_track)
-
-        if text_channel:
-            try:
-                src_label = next_track.get("source") or "Аудио"
-                await text_channel.send(f"Врубаю ({src_label}): **{next_track.get('title') or 'Трек'}**")
-            except Exception:
-                pass
-
-
 def _is_music_playing_for_guild(guild_id: int) -> bool:
-    sess = voice_sessions.get(guild_id)
-    vc = sess.get("vc") if sess else None
+    player = _get_wavelink_player(guild_id)
     return bool(
         music_random_mode.get(guild_id)
-        or music_current.get(guild_id)
-        or music_queues.get(guild_id)
-        or (vc and vc.is_playing())
+        or (player and (player.playing or not player.queue.is_empty))
     )
 
 
@@ -1476,7 +1174,6 @@ async def voice_session_loop(guild_id: int):
                 await _cleanup_voice_session(guild_id)
                 break
 
-        # Если играет музыка или включён бесконечный рандом — в войсе молчим и не слушаем микрофоны
         if _is_music_playing_for_guild(guild_id):
             session["buffers"].clear()
             session["last_spoke"].clear()
@@ -1584,10 +1281,6 @@ async def voice_session_loop(guild_id: int):
 
 async def _cleanup_voice_session(guild_id: int):
     music_random_mode.pop(guild_id, None)
-    music_queues.pop(guild_id, None)
-    cur = music_current.pop(guild_id, None)
-    if cur and cur.get("file_path"):
-        _safe_remove_file(cur["file_path"])
 
     old = voice_sessions.pop(guild_id, None)
     vc = old.get("vc") if old else None
@@ -1626,22 +1319,18 @@ async def join_voice_channel(
 
     existing = voice_sessions.get(guild_id)
     existing_vc = (existing.get("vc") if existing else None) or channel.guild.voice_client
-    if existing_vc and existing_vc.is_connected() and existing_vc.channel and existing_vc.channel.id == channel.id:
+    if (
+        existing_vc
+        and not isinstance(existing_vc, wavelink.Player)
+        and existing_vc.is_connected()
+        and existing_vc.channel
+        and existing_vc.channel.id == channel.id
+    ):
         try:
             await existing_vc.edit(deafen=music_mode, mute=False)
         except Exception:
             pass
         if existing and existing.get("vc") is existing_vc:
-            if music_mode:
-                cb = existing.get("callback")
-                conn = getattr(existing_vc, "_connection", None)
-                reader = getattr(conn, "_socket_reader", None) if conn else None
-                if reader and cb:
-                    try:
-                        reader.unregister(cb)
-                    except Exception:
-                        pass
-                existing["callback"] = None
             return existing
 
     await _cleanup_voice_session(guild_id)
@@ -1754,7 +1443,7 @@ async def on_ready():
     print(
         f"Бот запущен как {bot.user} (ID: {bot.user.id}) | "
         f"opus={discord.opus.is_loaded()} | davey={davey is not None} | "
-        f"yt_dlp={yt_dlp is not None}"
+        f"wavelink={wavelink.__version__}"
     )
 
     await bot.change_presence(
@@ -1779,6 +1468,7 @@ async def on_ready():
     for _, line in loaded[-35:]:
         server_feed.append(line)
 
+    bot.loop.create_task(init_lavalink())
     bot.loop.create_task(evening_quiet_watcher())
 
 
@@ -1808,6 +1498,11 @@ async def on_message(message: discord.Message):
         if any(w in content_lower for w in ("скип", "дальше", "следующ")):
             target_vc = _get_author_voice_channel(message)
             gid = target_vc.guild.id if target_vc else (message.guild.id if message.guild else None)
+            player = _get_wavelink_player(gid) if gid else None
+            if player and player.playing:
+                await player.skip(force=True)
+                await message.reply("Скипнула.", mention_author=False)
+                return
             sess = voice_sessions.get(gid) if gid else None
             vc_obj = sess.get("vc") if sess else None
             if vc_obj and vc_obj.is_connected() and vc_obj.is_playing():
@@ -1820,8 +1515,9 @@ async def on_message(message: discord.Message):
         if any(w in content_lower for w in ("очередь", "плейлист", "что играет")) and not SPOTIFY_RE.search(content_lower) and not SOUNDCLOUD_URL_RE.search(content_lower):
             target_vc = _get_author_voice_channel(message)
             gid = target_vc.guild.id if target_vc else (message.guild.id if message.guild else None)
-            cur = music_current.get(gid) if gid else None
-            q = music_queues.get(gid, []) if gid else []
+            player = _get_wavelink_player(gid) if gid else None
+            cur = player.current if player else None
+            q = list(player.queue) if player else []
             if not cur and not q:
                 rnd_mode = music_random_mode.get(gid) if gid else None
                 if rnd_mode:
@@ -1832,9 +1528,9 @@ async def on_message(message: discord.Message):
             else:
                 lines = []
                 if cur:
-                    lines.append(f"Сейчас: **{cur.get('title') or 'Трек'}**")
+                    lines.append(f"Сейчас: **{cur.title}**")
                 for idx, item in enumerate(q[:10], start=1):
-                    lines.append(f"{idx}. {item.get('title') or 'Трек'}")
+                    lines.append(f"{idx}. {item.title}")
                 if len(q) > 10:
                     lines.append(f"...и ещё {len(q) - 10} треков")
                 await message.reply("\n".join(lines), mention_author=False)
@@ -1845,10 +1541,10 @@ async def on_message(message: discord.Message):
             gid = target_vc.guild.id if target_vc else (message.guild.id if message.guild else None)
             if gid:
                 music_random_mode[gid] = False
-                music_queues.pop(gid, None)
-                cur = music_current.pop(gid, None)
-                if cur and cur.get("file_path"):
-                    _safe_remove_file(cur["file_path"])
+                player = _get_wavelink_player(gid)
+                if player:
+                    player.queue.clear()
+                    await player.stop()
                 sess = voice_sessions.get(gid)
                 vc_obj = sess.get("vc") if sess else None
                 if vc_obj and vc_obj.is_playing():
@@ -1863,36 +1559,22 @@ async def on_message(message: discord.Message):
                 return
 
             gid = target_vc.guild.id
-            sess = voice_sessions.get(gid)
-            already_in_vc = (
-                sess
-                and sess.get("vc")
-                and sess["vc"].is_connected()
-                and sess["vc"].channel.id == target_vc.id
-            )
-            if not already_in_vc:
-                sess = await join_voice_channel(target_vc, message.channel, silent_entry=True, music_mode=True)
-                if not sess:
-                    return
-
             genre = _parse_random_genre(content_lower)
             music_random_mode[gid] = genre if genre else True
-            music_queues[gid] = []
 
             if genre:
                 first_track = await fetch_random_deezer_track(genre)
-                if first_track:
-                    music_queues[gid].append(first_track)
+                query = (first_track or {}).get("search_text") or genre
                 await message.reply(
                     f"Врубаю бесконечный рандом — жанр: **{genre}**. Пиши «стоп музыку», когда надоест.",
                     mention_author=False,
                 )
             else:
+                first_track = await fetch_random_deezer_track(None)
+                query = (first_track or {}).get("search_text") or random.choice(RANDOM_SEEDS)
                 await message.reply("Врубаю бесконечный рандом — буду крутить, пока не напишешь «стоп музыку».", mention_author=False)
 
-            vc_obj = sess.get("vc")
-            if vc_obj and vc_obj.is_connected() and not vc_obj.is_playing() and not music_current.get(gid):
-                await play_next_music(gid, message.channel)
+            await play_with_lavalink(target_vc, query, message.channel, announce_added=False)
             return
 
         has_music_link = bool(SPOTIFY_RE.search(message.content or "") or SOUNDCLOUD_URL_RE.search(message.content or ""))
@@ -1912,52 +1594,11 @@ async def on_message(message: discord.Message):
                 await message.reply("Кинь ссылку на Spotify / SoundCloud или напиши название трека.", mention_author=False)
                 return
 
-            gid = target_vc.guild.id
-            sess = voice_sessions.get(gid)
-            already_in_vc = (
-                sess
-                and sess.get("vc")
-                and sess["vc"].is_connected()
-                and sess["vc"].channel.id == target_vc.id
-            )
-            if not already_in_vc:
-                sess = await join_voice_channel(target_vc, message.channel, silent_entry=True, music_mode=True)
-                if not sess:
-                    return
+            if not re.match(r"^https?://", music_query):
+                pretty_name, _ = await _lookup_deezer_metadata(music_query)
+                music_query = _normalize_query(pretty_name)
 
-            q_list = music_queues.setdefault(gid, [])
-
-            if "open.spotify.com" in music_query:
-                sp_tracks = await parse_spotify_tracks(music_query)
-                if not sp_tracks:
-                    await message.reply("Не смогла вытащить треки из этой ссылки Spotify (убедись, что плейлист открытый).", mention_author=False)
-                    return
-                q_list.extend(sp_tracks)
-                await message.reply(f"Закинула в очередь **{len(sp_tracks)}** трек(ов) из Spotify.", mention_author=False)
-            elif SOUNDCLOUD_URL_RE.match(music_query):
-                q_list.append({
-                    "title": music_query,
-                    "search_text": "",
-                    "raw_query": "",
-                    "duration": 0,
-                    "direct_url": music_query,
-                    "source": "SoundCloud",
-                })
-                await message.reply("Добавила трек с SoundCloud в очередь.", mention_author=False)
-            else:
-                pretty_name, dur_sec = await _lookup_deezer_metadata(music_query)
-                q_list.append({
-                    "title": pretty_name,
-                    "search_text": _normalize_query(pretty_name),
-                    "raw_query": _normalize_query(music_query),
-                    "duration": dur_sec,
-                    "source": "Поиск",
-                })
-                await message.reply(f"Добавила в очередь: **{pretty_name}**", mention_author=False)
-
-            vc_obj = sess.get("vc")
-            if vc_obj and vc_obj.is_connected() and not vc_obj.is_playing() and not music_current.get(gid):
-                await play_next_music(gid, message.channel)
+            await play_with_lavalink(target_vc, music_query, message.channel, announce_added=True)
             return
 
         sw_cmd = _parse_voice_switch_command(content_lower)
@@ -2017,6 +1658,15 @@ async def on_message(message: discord.Message):
         )):
             for gid in list(voice_sessions.keys()):
                 await _cleanup_voice_session(gid)
+            for guild in bot.guilds:
+                player = _get_wavelink_player(guild.id)
+                if player:
+                    music_random_mode[guild.id] = False
+                    player.queue.clear()
+                    try:
+                        await player.disconnect()
+                    except Exception:
+                        pass
             await message.reply("Всё, вышла.", mention_author=False)
             return
 
