@@ -220,7 +220,7 @@ server_feed = deque(maxlen=35)
 
 last_server_msg_time = time.time()
 last_spontaneous_reply_time = 0.0
-last_quiet_poke_date = None
+last_quiet_poke_at = None
 
 memory_lock = threading.Lock()
 
@@ -702,9 +702,6 @@ SPOTIFY_RE = re.compile(
     r"https?://open\.spotify\.com/(?:intl-[a-z-]+/)?(track|album|playlist)/([A-Za-z0-9]+)"
 )
 SOUNDCLOUD_URL_RE = re.compile(r"https?://(?:on\.)?soundcloud\.com/\S+")
-NEXT_DATA_RE = re.compile(
-    r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', re.S
-)
 
 RANDOM_SEEDS = (
     "rock", "pop", "classic", "love", "night", "fire", "rain", "star", "dream",
@@ -848,6 +845,15 @@ async def fetch_random_deezer_track(genre: str = None) -> dict:
         return {}
 
 
+intents = discord.Intents.default()
+intents.message_content = True
+intents.members = True
+intents.voice_states = True
+
+bot = discord.Client(intents=intents)
+voice_sessions = {}
+
+
 async def init_lavalink() -> bool:
     global lavalink_ready
     async with lavalink_init_lock:
@@ -874,6 +880,32 @@ def _get_wavelink_player(guild_id: int):
     if isinstance(vc, wavelink.Player) and vc.connected:
         return vc
     return None
+
+
+async def _cleanup_voice_session(guild_id: int):
+    music_random_mode.pop(guild_id, None)
+
+    old = voice_sessions.pop(guild_id, None)
+    vc = old.get("vc") if old else None
+    cb = old.get("callback") if old else None
+
+    guild = bot.get_guild(guild_id)
+    if vc is None and guild and guild.voice_client:
+        vc = guild.voice_client
+
+    if vc:
+        conn = getattr(vc, "_connection", None)
+        reader = getattr(conn, "_socket_reader", None) if conn else None
+        if reader and cb:
+            try:
+                reader.unregister(cb)
+            except Exception:
+                pass
+        try:
+            await vc.disconnect(force=True)
+        except Exception:
+            pass
+        await asyncio.sleep(0.2)
 
 
 async def get_music_player(target_vc: discord.VoiceChannel) -> wavelink.Player:
@@ -999,15 +1031,6 @@ async def on_wavelink_track_end(payload: wavelink.TrackEndEventPayload):
                 except Exception as e:
                     print(f"[Lavalink random play err] {e}")
         music_random_mode[gid] = False
-
-
-intents = discord.Intents.default()
-intents.message_content = True
-intents.members = True
-intents.voice_states = True
-
-bot = discord.Client(intents=intents)
-voice_sessions = {}
 
 
 def _decrypt_rtp_payload(conn, raw_packet: bytes):
@@ -1279,32 +1302,6 @@ async def voice_session_loop(guild_id: int):
             session["processing"] = False
 
 
-async def _cleanup_voice_session(guild_id: int):
-    music_random_mode.pop(guild_id, None)
-
-    old = voice_sessions.pop(guild_id, None)
-    vc = old.get("vc") if old else None
-    cb = old.get("callback") if old else None
-
-    guild = bot.get_guild(guild_id)
-    if vc is None and guild and guild.voice_client:
-        vc = guild.voice_client
-
-    if vc:
-        conn = getattr(vc, "_connection", None)
-        reader = getattr(conn, "_socket_reader", None) if conn else None
-        if reader and cb:
-            try:
-                reader.unregister(cb)
-            except Exception:
-                pass
-        try:
-            await vc.disconnect(force=True)
-        except Exception:
-            pass
-        await asyncio.sleep(0.2)
-
-
 async def join_voice_channel(
     channel: discord.VoiceChannel,
     text_channel: discord.abc.Messageable,
@@ -1405,21 +1402,23 @@ def _find_main_channel():
 
 
 async def evening_quiet_watcher():
-    global last_quiet_poke_date
+    global last_quiet_poke_at
     await bot.wait_until_ready()
     kyiv_tz = timezone(timedelta(hours=2))
 
     while not bot.is_closed():
         await asyncio.sleep(1200)
         now_local = datetime.now(kyiv_tz)
-        today_str = now_local.strftime("%Y-%m-%d")
+        enough_days_passed = (
+            last_quiet_poke_at is None
+            or (now_local - last_quiet_poke_at) >= timedelta(days=2)
+        )
 
-        if 18 <= now_local.hour <= 23 and last_quiet_poke_date != today_str:
+        if 18 <= now_local.hour <= 23 and enough_days_passed:
             idle_seconds = time.time() - last_server_msg_time
             if idle_seconds >= 7200:
                 channel = _find_main_channel()
                 if channel is not None:
-                    last_quiet_poke_date = today_str
                     try:
                         async with channel.typing():
                             msg_text = await bot.loop.run_in_executor(
@@ -1434,6 +1433,7 @@ async def evening_quiet_watcher():
                         msg_text = re.sub(r"\[SAY:\s*.*?\]", "", msg_text, flags=re.IGNORECASE | re.DOTALL).strip()
                         if msg_text:
                             await channel.send(msg_text)
+                            last_quiet_poke_at = now_local
                     except Exception:
                         pass
 
