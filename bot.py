@@ -854,10 +854,35 @@ bot = discord.Client(intents=intents)
 voice_sessions = {}
 
 
+async def _has_connected_lavalink_node() -> bool:
+    nodes = getattr(wavelink.Pool, "nodes", None) or {}
+    return any(
+        getattr(node, "status", None) == wavelink.NodeStatus.CONNECTED
+        for node in nodes.values()
+    )
+
+
+async def wait_for_lavalink_node(timeout: float = 12.0) -> bool:
+    global lavalink_ready
+    if await _has_connected_lavalink_node():
+        lavalink_ready = True
+        return True
+
+    await init_lavalink()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if await _has_connected_lavalink_node():
+            lavalink_ready = True
+            return True
+        await asyncio.sleep(0.25)
+    return False
+
+
 async def init_lavalink() -> bool:
     global lavalink_ready
     async with lavalink_init_lock:
-        if lavalink_ready and wavelink.Pool.nodes:
+        if await _has_connected_lavalink_node():
+            lavalink_ready = True
             return True
         if not LAVALINK_URI or not LAVALINK_PASSWORD:
             print("[Lavalink] Не заданы LAVALINK_URI или LAVALINK_PASSWORD")
@@ -865,8 +890,8 @@ async def init_lavalink() -> bool:
         try:
             node = wavelink.Node(uri=LAVALINK_URI, password=LAVALINK_PASSWORD)
             await wavelink.Pool.connect(nodes=[node], client=bot)
-            lavalink_ready = True
-            print(f"[Lavalink] подключено к {LAVALINK_URI}")
+            lavalink_ready = await _has_connected_lavalink_node()
+            print(f"[Lavalink] пул инициализирован для {LAVALINK_URI} (connected={lavalink_ready})")
             return True
         except Exception as e:
             lavalink_ready = False
@@ -993,8 +1018,8 @@ async def play_with_lavalink(
     gid = target_vc.guild.id
     music_channels[gid] = text_channel
 
-    if not await init_lavalink():
-        await text_channel.send("Музыкальный сервер (Lavalink) сейчас недоступен, попробуй позже.")
+    if not await wait_for_lavalink_node(timeout=12.0):
+        await text_channel.send("Музыкальный сервер (Lavalink) ещё не до конца поднялся, попробуй через пару секунд.")
         return
 
     player = await get_music_player(target_vc)
