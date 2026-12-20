@@ -788,7 +788,7 @@ def _prepare_cookiefile_copy() -> str:
         return src_cookies
 
 
-def _build_ydl_opts(download: bool) -> tuple:
+def _build_ydl_opts(download: bool, fmt: str = "bestaudio*/best") -> tuple:
     tmp_cookies = _prepare_cookiefile_copy()
     opts = {
         "quiet": True,
@@ -803,7 +803,8 @@ def _build_ydl_opts(download: bool) -> tuple:
         },
     }
     if download:
-        opts["format"] = "bestaudio/best[acodec!=none]/18/94/93/b"
+        if fmt:
+            opts["format"] = fmt
     else:
         opts["skip_download"] = True
         opts["extract_flat"] = True
@@ -1057,21 +1058,26 @@ def _ydl_download_target_sync(target: str) -> str:
         return ""
     file_id = f"tr_{uuid.uuid4().hex}"
     out_tmpl = os.path.join(MUSIC_TMP_DIR, f"{file_id}.%(ext)s")
-    opts, tmp_cookies = _build_ydl_opts(download=True)
-    opts["outtmpl"] = out_tmpl
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.download([target])
-        return _find_downloaded_file(file_id)
-    except Exception as e:
-        print(f"[yt-dlp dl err] {target}: {e}")
-        for fname in os.listdir(MUSIC_TMP_DIR):
-            if fname.startswith(file_id):
-                _safe_remove_file(os.path.join(MUSIC_TMP_DIR, fname))
-        return ""
-    finally:
-        if tmp_cookies and tmp_cookies.startswith(MUSIC_TMP_DIR):
-            _safe_remove_file(tmp_cookies)
+
+    for fmt in ("bestaudio*/best", ""):
+        opts, tmp_cookies = _build_ydl_opts(download=True, fmt=fmt)
+        opts["outtmpl"] = out_tmpl
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([target])
+            found = _find_downloaded_file(file_id)
+            if found:
+                return found
+        except Exception as e:
+            print(f"[yt-dlp dl err] {target} (fmt={fmt or 'default'}): {e}")
+            for fname in os.listdir(MUSIC_TMP_DIR):
+                if fname.startswith(file_id):
+                    _safe_remove_file(os.path.join(MUSIC_TMP_DIR, fname))
+        finally:
+            if tmp_cookies and tmp_cookies.startswith(MUSIC_TMP_DIR):
+                _safe_remove_file(tmp_cookies)
+
+    return ""
 
 
 def _ydl_search_and_download_sync(search_query: str, match_text: str, expected_dur: int) -> tuple:
