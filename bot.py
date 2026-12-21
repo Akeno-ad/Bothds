@@ -152,9 +152,17 @@ _dgw.DiscordVoiceWebSocket.received_message = _debug_recv_msg
 _dgw.DiscordVoiceWebSocket.received_binary_message = _debug_recv_bin
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+OPENROUTER_API_KEYS = [
+    k.strip()
+    for k in (
+        os.getenv("OPENROUTER_API_KEY"),
+        os.getenv("OPENROUTER_API_KEY_2"),
+        os.getenv("OPENROUTER_API_KEY_3"),
+    )
+    if k and k.strip()
+]
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-FISH_API_KEY = os.getenv("FISH_API_KEY", "sk-fish-hIsJ2qj5ENw1qyDTFIIrQgAd0mAy8ckxn7q5CZWJiZI")
+FISH_API_KEY = os.getenv("FISH_API_KEY")
 MY_USER_ID = os.getenv("MY_USER_ID")
 MAIN_CHANNEL_ID = os.getenv("MAIN_CHANNEL_ID")
 PORT = int(os.getenv("PORT", 8100))
@@ -262,7 +270,7 @@ def _call_chat_api(
     model: str,
     messages: list,
     extra_headers: dict = None,
-    max_tokens: int = 350,
+    max_tokens: int = 1000,
 ) -> str:
     payload = json.dumps({
         "model": model,
@@ -347,31 +355,38 @@ def ask_llm(
                 GROQ_API_KEY,
                 "llama-3.1-8b-instant",
                 messages,
-                max_tokens=95,
+                max_tokens=150,
             )
         except Exception as e:
             last_err = e
+            print(f"[LLM Groq err] {e}")
 
-    if not reply_text and OPENROUTER_API_KEY:
+    if not reply_text and OPENROUTER_API_KEYS:
         or_headers = {
             "HTTP-Referer": "https://akeno.alwaysdata.net",
             "X-Title": "Yumi Discord Bot",
         }
-        for _ in range(2):
-            try:
-                reply_text = _call_chat_api(
-                    "https://openrouter.ai/api/v1/chat/completions",
-                    OPENROUTER_API_KEY,
-                    "openrouter/free",
-                    messages,
-                    or_headers,
-                    max_tokens=1000,
-                )
-                if reply_text:
-                    break
-            except Exception as e:
-                last_err = e
-    elif not reply_text and not OPENROUTER_API_KEY and not last_err:
+        models_to_try = ("google/gemma-4-26b-a4b-it:free", "openrouter/free")
+        for model_name in models_to_try:
+            for idx, key in enumerate(OPENROUTER_API_KEYS, start=1):
+                try:
+                    reply_text = _call_chat_api(
+                        "https://openrouter.ai/api/v1/chat/completions",
+                        key,
+                        model_name,
+                        messages,
+                        or_headers,
+                        max_tokens=1000,
+                    )
+                    if reply_text:
+                        break
+                    print(f"[LLM empty] model={model_name} key=#{idx}")
+                except Exception as e:
+                    last_err = e
+                    print(f"[LLM err] model={model_name} key=#{idx}: {e}")
+            if reply_text:
+                break
+    elif not reply_text and not OPENROUTER_API_KEYS and not last_err:
         last_err = "не задан OPENROUTER_API_KEY"
 
     if not reply_text:
@@ -1593,7 +1608,7 @@ async def on_ready():
     print(
         f"Бот запущен как {bot.user} (ID: {bot.user.id}) | "
         f"opus={discord.opus.is_loaded()} | davey={davey is not None} | "
-        f"wavelink={wavelink.__version__}"
+        f"wavelink={wavelink.__version__} | or_keys={len(OPENROUTER_API_KEYS)}"
     )
 
     await bot.change_presence(
@@ -1762,10 +1777,12 @@ async def on_message(message: discord.Message):
                 async def _fill_spotify_queue(rest: list):
                     if not await wait_for_lavalink_node(timeout=10.0):
                         return
-                    player = _get_wavelink_player(target_vc.guild.id)
-                    if not player:
-                        return
                     for q_item in rest:
+                        if not music_random_mode.get(target_vc.guild.id) and not _get_wavelink_player(target_vc.guild.id):
+                            return
+                        player = _get_wavelink_player(target_vc.guild.id)
+                        if not player:
+                            return
                         try:
                             found = await _search_lavalink_tracks(q_item)
                             if found:
