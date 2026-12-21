@@ -378,9 +378,10 @@ def ask_llm(
             "X-Title": "Yumi Discord Bot",
         }
         models_to_try = (
-            "meta-llama/llama-3.3-70b-instruct:free",
-            "qwen/qwen3-235b-a22b:free",
+            "google/gemma-4-31b-it:free",
             "google/gemma-4-26b-a4b-it:free",
+            "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "z-ai/glm-5.3:free",
             "openrouter/free",
         )
         for model_name in models_to_try:
@@ -399,8 +400,9 @@ def ask_llm(
                     print(f"[LLM empty] model={model_name} key=#{idx}")
                 except Exception as e:
                     last_err = e
+                    err_str = str(e)
                     print(f"[LLM err] model={model_name} key=#{idx}: {e}")
-                    if "rate-limited upstream" in str(e):
+                    if "HTTP 404" in err_str or "rate-limited upstream" in err_str:
                         break
             if reply_text:
                 break
