@@ -223,9 +223,7 @@ SYSTEM_PROMPT = (
     "ПАМЯТЬ: Если собеседник сообщил о себе или друзьях важный новый факт (имя, игру, привычку, мем, событие), "
     "добавь в самом конце ответа скрытый тег [MEM: краткий факт с ником]. Например: [MEM: Malina любит играть в Mafia 2]. "
     "Пиши этот тег только для реально стоящих фактов, не на каждое сообщение. "
-    "ОТПРАВКА В ОБЩИЙ ЧАТ: Если хозяин сервера (Malina) в личных сообщениях просит тебя что-то написать, передать или объявить на сервере, "
-    "добавь в конец своего ответа скрытый тег [SAY: текст сообщения для сервера, написанный от твоего имени в твоём стиле]. "
-    "Например: [SAY: Пацаны, Malina просил передать, что он сейчас занят, не теряйте]."
+    "НЕ пиши тег [SAY: ...] в обычной переписке и НИКОГДА не отправляй сообщения в общий чат без явной просьбы."
 )
 
 chat_history = {}
@@ -262,6 +260,19 @@ def save_memory(fact: str):
                 items = items[-60:]
             with open(MEMORY_FILE, "w", encoding="utf-8") as f:
                 json.dump(items, f, ensure_ascii=False, indent=2)
+
+
+def _deduplicate_sentences(text: str) -> str:
+    parts = re.split(r"(?<=[.!?…])\s+", text.strip())
+    out = []
+    for p in parts:
+        p_clean = p.strip()
+        if not p_clean:
+            continue
+        if out and out[-1].lower() == p_clean.lower():
+            continue
+        out.append(p_clean)
+    return " ".join(out).strip()
 
 
 def _call_chat_api(
@@ -304,7 +315,7 @@ def _call_chat_api(
     raw_content = (msg.get("content") or "").strip()
     cleaned = re.sub(r"<think>.*?</think>", "", raw_content, flags=re.DOTALL).strip()
     cleaned = re.sub(r"<think>.*", "", cleaned, flags=re.DOTALL).strip()
-    return cleaned
+    return _deduplicate_sentences(cleaned)
 
 
 def ask_llm(
@@ -366,7 +377,12 @@ def ask_llm(
             "HTTP-Referer": "https://akeno.alwaysdata.net",
             "X-Title": "Yumi Discord Bot",
         }
-        models_to_try = ("google/gemma-4-26b-a4b-it:free", "openrouter/free")
+        models_to_try = (
+            "meta-llama/llama-3.3-70b-instruct:free",
+            "qwen/qwen3-235b-a22b:free",
+            "google/gemma-4-26b-a4b-it:free",
+            "openrouter/free",
+        )
         for model_name in models_to_try:
             for idx, key in enumerate(OPENROUTER_API_KEYS, start=1):
                 try:
@@ -384,6 +400,8 @@ def ask_llm(
                 except Exception as e:
                     last_err = e
                     print(f"[LLM err] model={model_name} key=#{idx}: {e}")
+                    if "rate-limited upstream" in str(e):
+                        break
             if reply_text:
                 break
     elif not reply_text and not OPENROUTER_API_KEYS and not last_err:
@@ -1926,19 +1944,11 @@ async def on_message(message: discord.Message):
             extra_hint,
         )
 
-    say_matches = re.findall(r"\[SAY:\s*(.*?)\]", reply, flags=re.IGNORECASE | re.DOTALL)
+    # Убираем любой случайный [SAY: ...], чтобы бот не слал сообщения в общий чат из ЛС
     reply = re.sub(r"\[SAY:\s*.*?\]", "", reply, flags=re.IGNORECASE | re.DOTALL).strip()
 
-    if say_matches and is_dm and str(message.author.id) == str(MY_USER_ID):
-        target_ch = _find_main_channel()
-        if target_ch is not None:
-            for to_say in say_matches:
-                if to_say.strip():
-                    await target_ch.send(to_say.strip())
-                    server_feed.append(f"[#{target_ch.name}] Yumi: {to_say.strip()}")
-
     if not reply:
-        reply = "Сделано, закинула в чат."
+        reply = "Ага, поняла."
 
     for i in range(0, len(reply), 1950):
         await message.reply(reply[i : i + 1950], mention_author=False)
