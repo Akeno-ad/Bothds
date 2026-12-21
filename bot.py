@@ -365,6 +365,7 @@ def ask_llm(
                     "openrouter/free",
                     messages,
                     or_headers,
+                    max_tokens=1000,
                 )
                 if reply_text:
                     break
