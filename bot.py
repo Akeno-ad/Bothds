@@ -12,7 +12,6 @@ import tempfile
 import threading
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 import uuid
 import wave
@@ -186,7 +185,6 @@ if not os.path.exists(FFMPEG_BIN):
 
 VOICE_TRIGGER_WORDS = ("юми", "юмы", "юме", "юму", "юля", "юни", "юмей", "yumi")
 
-# Каталог голосов Fish Audio: ключ -> (красивое имя, voice_id, алиасы для команд)
 FISH_VOICES = {
     "volodya": ("Володя", "5f9e15229e1c4f01a0133ab9f2b69566", ("волод", "вов")),
     "borat": ("Борат", "27ca90121c484d439304051bbd535083", ("борат",)),
@@ -733,7 +731,7 @@ def start_web_server():
     server.serve_forever()
 
 
-# --- МУЗЫКАЛЬНЫЙ МОДУЛЬ (WAVELINK / LAVALINK v4 + SPOTIFY EMBED + БЕСКОНЕЧНЫЙ РАНДОМ) ---
+# --- РАБОЧИЙ МУЗЫКАЛЬНЫЙ МОДУЛЬ (WAVELINK / LAVALINK v4 + SPOTIFY EMBED + БЕСКОНЕЧНЫЙ РАНДОМ) ---
 lavalink_ready = False
 lavalink_init_lock = asyncio.Lock()
 
@@ -1037,7 +1035,7 @@ async def _cleanup_voice_session(guild_id: int):
             await vc.disconnect(force=True)
         except Exception:
             pass
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.25)
 
 
 async def get_music_player(target_vc: discord.VoiceChannel) -> wavelink.Player:
@@ -1056,9 +1054,14 @@ async def get_music_player(target_vc: discord.VoiceChannel) -> wavelink.Player:
             await vc.disconnect(force=True)
         except Exception:
             pass
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(0.3)
 
-    player: wavelink.Player = await target_vc.connect(cls=wavelink.Player, self_deaf=True)
+    player: wavelink.Player = await target_vc.connect(
+        cls=wavelink.Player,
+        self_deaf=True,
+        timeout=15.0,
+        reconnect=True,
+    )
     player.autoplay = wavelink.AutoPlayMode.disabled
     return player
 
@@ -1129,7 +1132,14 @@ async def play_with_lavalink(
         await text_channel.send("Музыкальный сервер (Lavalink) ещё не до конца поднялся, попробуй через пару секунд.")
         return
 
-    player = await get_music_player(target_vc)
+    try:
+        player = await get_music_player(target_vc)
+    except Exception as e:
+        await _cleanup_voice_session(gid)
+        print(f"[Lavalink connect timeout] guild={gid} vc={target_vc.id}: {e}")
+        await text_channel.send(f"Не смогла зацепиться за войс **{target_vc.name}** (таймаут шлюза Discord). Попробуй ещё раз.")
+        return
+
     tracks = await _search_lavalink_tracks(query)
     if not tracks:
         await text_channel.send(f"Не нашла трек по запросу: **{query}**")
@@ -1946,7 +1956,6 @@ async def on_message(message: discord.Message):
             extra_hint,
         )
 
-    # Убираем любой случайный [SAY: ...], чтобы бот не слал сообщения в общий чат из ЛС
     reply = re.sub(r"\[SAY:\s*.*?\]", "", reply, flags=re.IGNORECASE | re.DOTALL).strip()
 
     if not reply:
